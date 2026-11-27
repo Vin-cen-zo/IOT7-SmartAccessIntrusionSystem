@@ -1,6 +1,15 @@
 #include <Arduino.h>
+#include <ArduinoJson.h>
+#include <cstring>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+
 #include "mqtt_contract.h"
 #include "config.h"
+#include "door_state.h"
+#include "mqtt_node.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -8,27 +17,126 @@
 #include "secrets.example.h"
 #endif
 
-/**
- * ESP32S #1 — Door & Perimeter Unit (Milik Anggota 2)
- *
- * Referensi kontrak & arsitektur di docs/architecture.md:
- * - 5 FreeRTOS Tasks:
- *   1. TaskPerimeterRead (prio 4, 4096 B) : IntrusionSem dari ISR Reed (GPIO 26) & SW-420 (GPIO 34)
- *   2. TaskDoorControl   (prio 3, 3072 B) : DoorCmdQueue -> kontrol Servo SG90
- *   3. TaskAccessInput   (prio 3, 4096 B) : Polling RFID RC522, Strict 1-to-1 MFA, fail_count, 3 LED
- *   4. TaskMQTT          (prio 2, 8192 B) : WiFi & Mosquitto, MqttOutQueue, vision/result & hub/command
- *   5. TaskHeartbeat     (prio 1, 3072 B) : Publish heartbeat tiap 2000 ms
- * - 3 Software Timers: FaceWindowTimer (15 s), AutoLockTimer (10 s), LockoutTimer (30 s)
- */
+SemaphoreHandle_t xStateMutex   = NULL;
+QueueHandle_t     xMqttOutQueue = NULL;
+QueueHandle_t     xDoorCmdQueue = NULL;
+SemaphoreHandle_t xIntrusionSem = NULL;
+SystemContext     gCtx;
+
+const char* doorStateToString(DoorState state) {
+    switch (state) {
+        case DoorState::ARMED:    return STATE_ARMED;
+        case DoorState::DISARMED: return STATE_DISARMED;
+        case DoorState::UNLOCKED: return STATE_UNLOCKED;
+        case DoorState::LOCKOUT:  return STATE_LOCKOUT;
+        case DoorState::ALARM:    return STATE_ALARM;
+        default:                  return STATE_ARMED;
+    }
+}
+
+bool enqueueMqttMessage(const char* topic, const char* payload, bool retain) {
+    if (xMqttOutQueue == NULL || topic == nullptr || payload == nullptr) {
+        return false;
+    }
+
+    MqttOutMessage msg;
+    strncpy(msg.topic, topic, sizeof(msg.topic) - 1);
+    msg.topic[sizeof(msg.topic) - 1] = '\0';
+
+    strncpy(msg.payload, payload, sizeof(msg.payload) - 1);
+    msg.payload[sizeof(msg.payload) - 1] = '\0';
+
+    msg.retain = retain;
+    return (xQueueSend(xMqttOutQueue, &msg, pdMS_TO_TICKS(20)) == pdPASS);
+}
+
+bool publishDoorStatus() {
+    DoorState st = DoorState::ARMED;
+    char userBuf[32] = "none";
+    bool doorOpen = false;
+
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        st = gCtx.state;
+        strncpy(userBuf, gCtx.activeUser, sizeof(userBuf) - 1);
+        userBuf[sizeof(userBuf) - 1] = '\0';
+        doorOpen = gCtx.doorOpen;
+        xSemaphoreGive(xStateMutex);
+    } else {
+        return false;
+    }
+
+    JsonDocument doc;
+    doc["state"] = doorStateToString(st);
+    doc["user"] = userBuf;
+    doc["door_open"] = doorOpen;
+
+    char payloadBuf[192];
+    serializeJson(doc, payloadBuf, sizeof(payloadBuf));
+    return enqueueMqttMessage(TOPIC_DOOR_STATUS, payloadBuf, true);
+}
+
+void onVisionResultReceived(bool faceValid, const char* user, float score) {
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        return;
+    }
+
+    if (gCtx.state == DoorState::LOCKOUT || gCtx.state == DoorState::ALARM) {
+        xSemaphoreGive(xStateMutex);
+        Serial.println("[MFA] Vision diabaikan karena state LOCKOUT/ALARM");
+        return;
+    }
+
+    if (faceValid) {
+        gCtx.faceValidActive = true;
+        strncpy(gCtx.pendingFaceUser, user ? user : "unknown", sizeof(gCtx.pendingFaceUser) - 1);
+        gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        Serial.printf("[MFA] Face valid: user=%s (score=%.2f), menunggu RFID...\n",
+                      gCtx.pendingFaceUser, score);
+    } else {
+        gCtx.faceValidActive = false;
+        strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
+        gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        Serial.printf("[MFA] UNKNOWN face (score=%.2f)\n", score);
+    }
+
+    xSemaphoreGive(xStateMutex);
+}
+
+void onHubCommandReceived(const char* cmd) {
+    if (cmd == nullptr || cmd[0] == '\0') {
+        return;
+    }
+    Serial.printf("[CMD] Diterima perintah Hub: %s\n", cmd);
+}
 
 void setup() {
     Serial.begin(115200);
     delay(200);
-    Serial.println("[ESP32_DOOR] Scaffolding ready");
-    Serial.print("[ESP32_DOOR] Broker target: ");
-    Serial.println(MQTT_BROKER_IP);
+
+    Serial.println("==========================================");
+    Serial.println("  ESP32S #1 - Door & Perimeter Unit       ");
+    Serial.println("==========================================");
+
+    xStateMutex   = xSemaphoreCreateMutex();
+    xMqttOutQueue = xQueueCreate(16, sizeof(MqttOutMessage));
+    xDoorCmdQueue = xQueueCreate(8, sizeof(DoorCommand));
+    xIntrusionSem = xSemaphoreCreateBinary();
+
+    if (xStateMutex == NULL || xMqttOutQueue == NULL ||
+        xDoorCmdQueue == NULL || xIntrusionSem == NULL) {
+        Serial.println("[ERROR] Gagal membuat objek IPC FreeRTOS!");
+        return;
+    }
+
+    gCtx.inGracePeriod = true;
+    gCtx.graceUntilMs = millis() + STARTUP_GRACE_MS;
+
+    xTaskCreatePinnedToCore(vMqttTask,      "TaskMQTT",      8192, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(vHeartbeatTask, "TaskHeartbeat", 3072, NULL, 1, NULL, 1);
+
+    Serial.printf("[ESP32_DOOR] Broker target: %s:%d\n", MQTT_BROKER_IP, MQTT_BROKER_PORT);
 }
 
 void loop() {
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    vTaskDelay(portMAX_DELAY);
 }
