@@ -10,6 +10,7 @@
 #include "config.h"
 #include "door_state.h"
 #include "mqtt_node.h"
+#include "door_control.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -48,6 +49,25 @@ bool enqueueMqttMessage(const char* topic, const char* payload, bool retain) {
 
     msg.retain = retain;
     return (xQueueSend(xMqttOutQueue, &msg, pdMS_TO_TICKS(20)) == pdPASS);
+}
+
+bool enqueueDoorCommand(DoorCommand cmd) {
+    if (xDoorCmdQueue == NULL) {
+        return false;
+    }
+    return (xQueueSend(xDoorCmdQueue, &cmd, pdMS_TO_TICKS(20)) == pdPASS);
+}
+
+bool isPerimeterGraceActive() {
+    bool active = false;
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (gCtx.inGracePeriod && (int32_t)(millis() - gCtx.graceUntilMs) >= 0) {
+            gCtx.inGracePeriod = false;
+        }
+        active = gCtx.inGracePeriod;
+        xSemaphoreGive(xStateMutex);
+    }
+    return active;
 }
 
 bool publishDoorStatus() {
@@ -128,11 +148,14 @@ void setup() {
         return;
     }
 
+    initDoorIndicators();
+
     gCtx.inGracePeriod = true;
     gCtx.graceUntilMs = millis() + STARTUP_GRACE_MS;
 
-    xTaskCreatePinnedToCore(vMqttTask,      "TaskMQTT",      8192, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(vHeartbeatTask, "TaskHeartbeat", 3072, NULL, 1, NULL, 1);
+    xTaskCreatePinnedToCore(vDoorControlTask, "TaskDoorControl", 3072, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(vMqttTask,        "TaskMQTT",        8192, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(vHeartbeatTask,   "TaskHeartbeat",   3072, NULL, 1, NULL, 1);
 
     Serial.printf("[ESP32_DOOR] Broker target: %s:%d\n", MQTT_BROKER_IP, MQTT_BROKER_PORT);
 }

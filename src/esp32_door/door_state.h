@@ -45,6 +45,8 @@ extern SystemContext gCtx;
 
 const char* doorStateToString(DoorState state);
 bool enqueueMqttMessage(const char* topic, const char* payload, bool retain);
+bool enqueueDoorCommand(DoorCommand cmd);
+bool isPerimeterGraceActive();
 bool publishDoorStatus();
 void onVisionResultReceived(bool faceValid, const char* user, float score);
 void onHubCommandReceived(const char* cmd);
