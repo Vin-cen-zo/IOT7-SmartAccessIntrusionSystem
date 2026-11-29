@@ -5,12 +5,14 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/timers.h"
 
 #include "mqtt_contract.h"
 #include "config.h"
 #include "door_state.h"
 #include "mqtt_node.h"
 #include "door_control.h"
+#include "access_input.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -18,10 +20,13 @@
 #include "secrets.example.h"
 #endif
 
-SemaphoreHandle_t xStateMutex   = NULL;
-QueueHandle_t     xMqttOutQueue = NULL;
-QueueHandle_t     xDoorCmdQueue = NULL;
-SemaphoreHandle_t xIntrusionSem = NULL;
+SemaphoreHandle_t xStateMutex      = NULL;
+QueueHandle_t     xMqttOutQueue    = NULL;
+QueueHandle_t     xDoorCmdQueue    = NULL;
+SemaphoreHandle_t xIntrusionSem    = NULL;
+TimerHandle_t     xFaceWindowTimer = NULL;
+TimerHandle_t     xAutoLockTimer   = NULL;
+TimerHandle_t     xLockoutTimer    = NULL;
 SystemContext     gCtx;
 
 const char* doorStateToString(DoorState state) {
@@ -95,6 +100,20 @@ bool publishDoorStatus() {
     return enqueueMqttMessage(TOPIC_DOOR_STATUS, payloadBuf, true);
 }
 
+bool publishDoorAlert(const char* type, const char* detail) {
+    if (type == nullptr || detail == nullptr) {
+        return false;
+    }
+
+    JsonDocument doc;
+    doc["type"] = type;
+    doc["detail"] = detail;
+
+    char payloadBuf[192];
+    serializeJson(doc, payloadBuf, sizeof(payloadBuf));
+    return enqueueMqttMessage(TOPIC_DOOR_ALERT, payloadBuf, false);
+}
+
 void onVisionResultReceived(bool faceValid, const char* user, float score) {
     if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
         return;
@@ -110,16 +129,24 @@ void onVisionResultReceived(bool faceValid, const char* user, float score) {
         gCtx.faceValidActive = true;
         strncpy(gCtx.pendingFaceUser, user ? user : "unknown", sizeof(gCtx.pendingFaceUser) - 1);
         gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
-        Serial.printf("[MFA] Face valid: user=%s (score=%.2f), menunggu RFID...\n",
-                      gCtx.pendingFaceUser, score);
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) {
+            xTimerReset(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        }
+        Serial.printf("[MFA] Face valid: user=%s (score=%.2f), window %lu ms aktif...\n",
+                      user ? user : "unknown", score, (unsigned long)FACE_WINDOW_MS);
     } else {
         gCtx.faceValidActive = false;
         strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
         gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) {
+            xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        }
         Serial.printf("[MFA] UNKNOWN face (score=%.2f)\n", score);
     }
-
-    xSemaphoreGive(xStateMutex);
 }
 
 void onHubCommandReceived(const char* cmd) {
@@ -148,11 +175,24 @@ void setup() {
         return;
     }
 
+    xFaceWindowTimer = xTimerCreate("FaceWindowTimer", pdMS_TO_TICKS(FACE_WINDOW_MS),
+                                    pdFALSE, NULL, faceWindowCallback);
+    xAutoLockTimer   = xTimerCreate("AutoLockTimer", pdMS_TO_TICKS(AUTO_LOCK_MS),
+                                    pdFALSE, NULL, autoLockCallback);
+    xLockoutTimer    = xTimerCreate("LockoutTimer", pdMS_TO_TICKS(LOCKOUT_MS),
+                                    pdFALSE, NULL, lockoutCallback);
+
+    if (xFaceWindowTimer == NULL || xAutoLockTimer == NULL || xLockoutTimer == NULL) {
+        Serial.println("[ERROR] Gagal membuat Software Timer FreeRTOS!");
+        return;
+    }
+
     initDoorIndicators();
 
     gCtx.inGracePeriod = true;
     gCtx.graceUntilMs = millis() + STARTUP_GRACE_MS;
 
+    xTaskCreatePinnedToCore(vAccessInputTask, "TaskAccessInput", 4096, NULL, 3, NULL, 1);
     xTaskCreatePinnedToCore(vDoorControlTask, "TaskDoorControl", 3072, NULL, 3, NULL, 1);
     xTaskCreatePinnedToCore(vMqttTask,        "TaskMQTT",        8192, NULL, 2, NULL, 0);
     xTaskCreatePinnedToCore(vHeartbeatTask,   "TaskHeartbeat",   3072, NULL, 1, NULL, 1);
