@@ -223,6 +223,22 @@ void vAccessInputTask(void* pvParameters) {
                     Serial.printf("[SERIAL] Simulasi tap UID=%s\n", uid.c_str());
                     processUidTap(uid.c_str());
                 }
+            } else if (line.equalsIgnoreCase("STATUS")) {
+                if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+                    Serial.printf(
+                        "[STATUS] state=%s user=%s door_open=%d relock=%d face=%d(%s) fail=%u grace=%d reed_raw=%d\n",
+                        doorStateToString(gCtx.state),
+                        gCtx.activeUser,
+                        gCtx.doorOpen ? 1 : 0,
+                        gCtx.pendingRelock ? 1 : 0,
+                        gCtx.faceValidActive ? 1 : 0,
+                        gCtx.pendingFaceUser,
+                        gCtx.failCount,
+                        gCtx.inGracePeriod ? 1 : 0,
+                        digitalRead(PIN_REED_SWITCH)
+                    );
+                    xSemaphoreGive(xStateMutex);
+                }
             }
         }
 
