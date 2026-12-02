@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 import config
 from confirmation import ConfirmationTracker, RecognitionResult
+from launcher import get_dataset_summary, resolve_python_executable, save_env_values
 from mqtt_client import VisionMqttClient
 from recognizer import FaceRecognizer, is_valid_username, select_largest_face
 
@@ -233,6 +236,39 @@ class TestFaceSelectionAndModels(unittest.TestCase):
         )
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
         self.assertEqual(recognizer.recognize_faces(blank), [])
+
+
+class TestLauncherHelpers(unittest.TestCase):
+    def test_get_dataset_summary_counts_valid_user_images(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "andi").mkdir()
+            (root / "andi" / "01.jpg").write_bytes(b"fake")
+            (root / "andi" / "02.png").write_bytes(b"fake")
+            (root / "andi" / "notes.txt").write_text("ignore", encoding="utf-8")
+            (root / "Invalid Name").mkdir()
+            (root / "Invalid Name" / "01.jpg").write_bytes(b"fake")
+
+            summary = get_dataset_summary(root)
+            self.assertEqual(summary, {"andi": 2})
+
+    def test_save_env_values_writes_expected_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            save_env_values(env_path, "192.168.43.100", "1883", "0", "0.363")
+            text = env_path.read_text(encoding="utf-8")
+            self.assertIn("MQTT_BROKER_IP=192.168.43.100", text)
+            self.assertIn("MQTT_BROKER_PORT=1883", text)
+            self.assertIn("VIDEO_SOURCE=0", text)
+            self.assertIn("SFACE_COSINE_THRESHOLD=0.363", text)
+
+    def test_resolve_python_executable_prefers_local_venv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_py = root / ".venv" / "Scripts" / "python.exe"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_bytes(b"")
+            self.assertEqual(resolve_python_executable(root), str(fake_py))
 
 
 if __name__ == "__main__":

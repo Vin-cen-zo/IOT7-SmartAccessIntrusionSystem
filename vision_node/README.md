@@ -8,6 +8,7 @@ Modul deteksi & pengenalan wajah berbasis **OpenCV YuNet + SFace** yang mem-publ
 
 | File | Fungsi |
 | :--- | :--- |
+| `launcher.py` | Menu interaktif terpadu untuk menjalankan Vision Node, enroll dataset, unduh model, tes, dan edit `.env` |
 | `main.py` | Entry point utama: menangkap video (Webcam / ESP32-CAM), menjalankan YuNet+SFace, konfirmasi 5 frame + cooldown 3000 ms, dan publish MQTT |
 | `config.py` | Konstanta kalibrasi lokal (`SFACE_COSINE_THRESHOLD`, `VIDEO_SOURCE`, broker MQTT) dengan dukungan override dari `.env` |
 | `recognizer.py` | Wrapper OpenCV `FaceDetectorYN` (YuNet) + `FaceRecognizerSF` (SFace) multi-wajah dan pemuatan embedding `dataset/<username>/*.jpg` |
@@ -69,6 +70,12 @@ copy .env.example .env
 ---
 
 ## 4. Menjalankan Vision Node
+
+### Cara Tercepat: Menu Launcher Terpadu
+```powershell
+python launcher.py
+```
+Launcher otomatis memakai `.venv` lokal, menampilkan status model & dataset, serta menyediakan menu untuk menjalankan Vision Node (MQTT / Dry-Run / Headless), enroll wajah, unduh model, unit test, dan konfigurasi `.env`.
 
 ### Mode Normal (Webcam Laptop → Mosquitto)
 ```powershell
