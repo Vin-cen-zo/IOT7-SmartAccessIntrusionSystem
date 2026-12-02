@@ -1,18 +1,29 @@
-"""Entry point Vision Node: OpenCV YuNet + SFace -> MQTT `security/vision/result`."""
+"""Entry point Vision Node: Multi-ImageSource -> YuNet + SFace -> MQTT `security/vision/result`."""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import sys
+import math
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
+import numpy as np
 
 import config
 from confirmation import ConfirmationTracker, RecognitionResult
+from image_source import (
+    FallbackImageSource,
+    ImageSource,
+    WebcamSource,
+    create_image_source,
+    parse_source_specs,
+)
+from imagekit_uploader import ImageKitUploader, UploadEventGate
 from mqtt_client import VisionMqttClient
 from recognizer import FaceRecognizer
 
@@ -24,43 +35,198 @@ logging.basicConfig(
 logger = logging.getLogger("vision_node")
 
 
-def parse_source(raw: str) -> Union[int, str]:
-    raw = raw.strip()
-    return int(raw) if raw.isdigit() else raw
+class SourcePipeline:
+    """Pipeline independen per kamera: reader thread async + ConfirmationTracker sendiri."""
+
+    def __init__(
+        self,
+        source_id: str,
+        image_source: ImageSource,
+        tracker: ConfirmationTracker,
+        upload_gate: Optional[UploadEventGate] = None,
+    ) -> None:
+        self.source_id = source_id
+        self.image_source = image_source
+        self.tracker = tracker
+        self.upload_gate = upload_gate or UploadEventGate(
+            min_upload_interval_sec=config.IMAGEKIT_MIN_UPLOAD_INTERVAL_SEC,
+            presence_timeout_sec=config.IMAGEKIT_PRESENCE_TIMEOUT_SEC,
+            movement_threshold=config.IMAGEKIT_MOVEMENT_THRESHOLD,
+        )
+
+        self._lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._frame_seq: int = 0
+        self._last_consumed_seq: int = 0
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+        self.prev_time: float = time.monotonic()
+        self.fps: float = 0.0
+        self.last_results: List[RecognitionResult] = []
+        self.last_raw_frame: Optional[np.ndarray] = None
+        self.last_display: Optional[np.ndarray] = None
+        self._snapshot_lock = threading.Lock()
+
+    def record_snapshot(
+        self, frame: np.ndarray, results: Sequence[RecognitionResult]
+    ) -> None:
+        with self._snapshot_lock:
+            self.last_raw_frame = frame.copy()
+            self.last_results = list(results)
+
+    def get_snapshot(self) -> Tuple[Optional[np.ndarray], List[RecognitionResult]]:
+        with self._snapshot_lock:
+            if self.last_raw_frame is None:
+                return None, []
+            return self.last_raw_frame.copy(), list(self.last_results)
+
+    def start(self) -> bool:
+        if not self.image_source.open():
+            return False
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._capture_loop,
+            name=f"src-{self.source_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def _capture_loop(self) -> None:
+        while not self._stop_event.is_set():
+            frame = self.image_source.read()
+            if frame is None:
+                time.sleep(0.01)
+                continue
+            with self._lock:
+                self._latest_frame = frame
+                self._frame_seq += 1
+
+    def take_latest_frame(self) -> Optional[np.ndarray]:
+        """Ambil frame terbaru yang belum diproses secara non-blocking."""
+        with self._lock:
+            if self._frame_seq == self._last_consumed_seq or self._latest_frame is None:
+                return None
+            self._last_consumed_seq = self._frame_seq
+            return self._latest_frame.copy()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.image_source.close()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self._thread = None
 
 
-def open_video_capture(
-    source: Union[int, str],
-    width: int = config.CAMERA_WIDTH,
-    height: int = config.CAMERA_HEIGHT,
-) -> cv2.VideoCapture:
-    """Buka sumber video (Webcam index int atau URL MJPEG ESP32-CAM)."""
-    if isinstance(source, int):
-        # Di Windows, CAP_DSHOW sering lebih cepat dan stabil untuk webcam lokal
-        if sys.platform == "win32":
-            cap = cv2.VideoCapture(source, cv2.CAP_DSHOW)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(source)
-        else:
-            cap = cv2.VideoCapture(source)
-        if cap.isOpened():
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        return cap
+def make_placeholder_tile(
+    source_id: str,
+    source_label: str,
+    width: int = config.GRID_TILE_WIDTH,
+    height: int = config.GRID_TILE_HEIGHT,
+) -> np.ndarray:
+    """Tile sementara saat kamera belum mengirim frame (mis. menunggu HTTP Push / reconnect)."""
+    tile = np.full((height, width, 3), 30, dtype=np.uint8)
+    cv2.putText(
+        tile,
+        f"[{source_id}] {source_label}",
+        (16, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        (220, 220, 220),
+        2,
+    )
+    cv2.putText(
+        tile,
+        "Waiting for frame...",
+        (16, height // 2),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 200, 255),
+        2,
+    )
+    return tile
 
-    cap = cv2.VideoCapture(source)
-    if cap.isOpened():
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return cap
+
+def compose_grid(
+    tiles: Sequence[np.ndarray],
+    tile_width: int = config.GRID_TILE_WIDTH,
+    tile_height: int = config.GRID_TILE_HEIGHT,
+) -> np.ndarray:
+    """Susun 1 atau beberapa frame kamera menjadi satu kanvas grid seragam."""
+    if not tiles:
+        return np.zeros((tile_height, tile_width, 3), dtype=np.uint8)
+    if len(tiles) == 1:
+        return tiles[0]
+
+    cols = math.ceil(math.sqrt(len(tiles)))
+    rows = math.ceil(len(tiles) / cols)
+    canvas = np.zeros((rows * tile_height, cols * tile_width, 3), dtype=np.uint8)
+
+    for idx, tile in enumerate(tiles):
+        r = idx // cols
+        c = idx % cols
+        resized = cv2.resize(tile, (tile_width, tile_height), interpolation=cv2.INTER_AREA)
+        y0 = r * tile_height
+        x0 = c * tile_width
+        canvas[y0 : y0 + tile_height, x0 : x0 + tile_width] = resized
+
+    return canvas
+
+
+def annotate_event_frame(
+    frame: np.ndarray,
+    results: Sequence[RecognitionResult],
+    source_id: str,
+    event_title: str,
+    banner_color: Tuple[int, int, int] = (0, 140, 0),
+) -> np.ndarray:
+    """Buat salinan frame beranotasi (bbox, landmark, label, & banner event) untuk upload."""
+    annotated = frame.copy()
+    h, w = annotated.shape[:2]
+
+    for result in results:
+        x, y, bw, bh = result.bbox
+        color = (0, 210, 0) if result.face_valid else (0, 0, 230)
+        cv2.rectangle(annotated, (x, y), (x + bw, y + bh), color, 2)
+        if result.landmarks:
+            for lx, ly in result.landmarks:
+                cv2.circle(annotated, (lx, ly), 2, (255, 220, 0), -1)
+        label = f"{result.user} ({result.score:.2f})"
+        text_y = max(56, y - 10)
+        cv2.putText(
+            annotated,
+            label,
+            (x, text_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+        )
+
+    # Top event banner + timestamp
+    cv2.rectangle(annotated, (0, 0), (w, 38), banner_color, -1)
+    ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cv2.putText(
+        annotated,
+        f"[{source_id}] {event_title} | {ts_str}",
+        (10, 26),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        2,
+    )
+    return annotated
 
 
 def draw_overlay(
-    frame,
+    frame: np.ndarray,
     results: Sequence[RecognitionResult],
     tracker: ConfirmationTracker,
     mqtt_connected: bool,
     dry_run: bool,
     fps: float,
+    source_id: str,
     source_label: str,
 ) -> None:
     """Gambar bounding box, skor cosine, progress konfirmasi 5 frame, dan status MQTT."""
@@ -69,30 +235,30 @@ def draw_overlay(
     # Header bar
     cv2.rectangle(frame, (0, 0), (w, 34), (25, 25, 25), -1)
     if dry_run:
-        mqtt_text = "MQTT: DRY-RUN"
+        mqtt_text = "DRY-RUN"
         mqtt_color = (0, 215, 255)
     elif mqtt_connected:
-        mqtt_text = "MQTT: OK"
+        mqtt_text = "MQTT:OK"
         mqtt_color = (80, 220, 80)
     else:
-        mqtt_text = "MQTT: OFF"
+        mqtt_text = "MQTT:OFF"
         mqtt_color = (80, 80, 240)
 
     cv2.putText(
         frame,
-        mqtt_text,
+        f"[{source_id}] {mqtt_text}",
         (10, 23),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.6,
+        0.55,
         mqtt_color,
         2,
     )
     cv2.putText(
         frame,
-        f"SRC: {source_label} | Faces: {len(results)} | FPS: {fps:.1f}",
-        (170, 23),
+        f"{source_label} | Faces:{len(results)} | {fps:.1f}fps",
+        (200, 23),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.52,
+        0.48,
         (220, 220, 220),
         1,
     )
@@ -114,7 +280,7 @@ def draw_overlay(
             label,
             (x, text_y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
+            0.6,
             color,
             2,
         )
@@ -123,7 +289,7 @@ def draw_overlay(
     cv2.rectangle(frame, (0, h - 30), (w, h), (25, 25, 25), -1)
     rem_ms = tracker.cooldown_remaining_ms()
     if rem_ms > 0:
-        status_str = f"Cooldown: {rem_ms / 1000.0:.1f}s | [R] Reload Dataset | [Q] Quit"
+        status_str = f"Cooldown ({tracker.current_label or '-'}): {rem_ms / 1000.0:.1f}s | [R] Reload | [Q] Quit"
     else:
         status_str = (
             f"Primary: {tracker.current_label or '-'} "
@@ -134,7 +300,7 @@ def draw_overlay(
         status_str,
         (10, h - 9),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
+        0.48,
         (230, 230, 230),
         1,
     )
@@ -142,13 +308,18 @@ def draw_overlay(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Vision Node (YuNet + SFace) -> MQTT security/vision/result"
+        description="Vision Node (Multi-ImageSource + YuNet + SFace) -> MQTT security/vision/result"
     )
     parser.add_argument(
         "--source",
-        type=str,
-        default=str(config.VIDEO_SOURCE),
-        help="Index webcam (mis. 0) atau URL MJPEG ESP32-CAM",
+        action="append",
+        dest="sources",
+        default=None,
+        help=(
+            "Sumber gambar (bisa diulang atau dipisah koma, mendukung nama `id=spec`): "
+            "0 / webcam:0, front=http://<ip>:81/stream, side=http://<ip>/capture, "
+            "http-push://0.0.0.0:8080/frame, atau file:<path>"
+        ),
     )
     parser.add_argument(
         "--broker",
@@ -187,15 +358,55 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-fallback",
         action="store_true",
-        help="Nonaktifkan fallback otomatis ke webcam 0 jika stream ESP32-CAM gagal",
+        help="Nonaktifkan fallback otomatis ke webcam 0 (pada mode 1 kamera)",
+    )
+    parser.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="Nonaktifkan upload gambar event ke ImageKit meskipun kunci API dikonfigurasi",
+    )
+    parser.add_argument(
+        "--upload-on",
+        type=str,
+        default=config.IMAGEKIT_UPLOAD_ON,
+        help="Pemicu upload ImageKit: all | none | kombinasi koma dari valid,unknown,alert",
     )
     return parser
 
 
+def build_image_source(source_spec: str, allow_fallback: bool) -> ImageSource:
+    """Bangun ImageSource utama + wrapper FallbackImageSource bila diperlukan."""
+    primary = create_image_source(
+        source_spec,
+        width=config.CAMERA_WIDTH,
+        height=config.CAMERA_HEIGHT,
+        timeout_sec=config.SOURCE_TIMEOUT_SEC,
+        poll_interval_ms=config.SNAPSHOT_POLL_INTERVAL_MS,
+    )
+    fallback: Optional[ImageSource] = None
+    if allow_fallback and not isinstance(primary, WebcamSource):
+        fallback = WebcamSource(
+            index=0, width=config.CAMERA_WIDTH, height=config.CAMERA_HEIGHT
+        )
+    return FallbackImageSource(
+        primary=primary,
+        fallback=fallback,
+        reconnect_delay_sec=config.STREAM_RECONNECT_DELAY_SEC,
+    )
+
+
 def main() -> int:
     args = build_arg_parser().parse_args()
-    video_source = parse_source(args.source)
-    allow_fallback = config.FALLBACK_TO_WEBCAM and not args.no_fallback
+    raw_sources = args.sources if args.sources else config.IMAGE_SOURCES
+    parsed_sources = parse_source_specs(raw_sources)
+    if not parsed_sources:
+        logger.error("Tidak ada sumber gambar yang dikonfigurasi.")
+        return 1
+
+    # Fallback otomatis ke webcam 0 hanya aktif pada mode 1 kamera agar tidak bentrok
+    allow_fallback = (
+        config.FALLBACK_TO_WEBCAM and not args.no_fallback and len(parsed_sources) == 1
+    )
 
     logger.info("Memuat model YuNet & SFace serta dataset wajah...")
     try:
@@ -212,10 +423,45 @@ def main() -> int:
         logger.error("%s", exc)
         return 1
 
-    tracker = ConfirmationTracker(
-        confirm_frames=config.CONFIRM_FRAMES,
-        cooldown_ms=config.PUBLISH_COOLDOWN_MS,
-    )
+    uploader: Optional[ImageKitUploader] = None
+    if not args.no_upload and config.IMAGEKIT_PRIVATE_KEY:
+        uploader = ImageKitUploader(
+            private_key=config.IMAGEKIT_PRIVATE_KEY,
+            upload_url=config.IMAGEKIT_UPLOAD_URL,
+            api_url=config.IMAGEKIT_API_URL,
+            folder=config.IMAGEKIT_FOLDER,
+            upload_on=args.upload_on,
+            jpeg_quality=config.IMAGEKIT_JPEG_QUALITY,
+            timeout_sec=config.IMAGEKIT_TIMEOUT_SEC,
+            retention_hours=config.IMAGEKIT_RETENTION_HOURS,
+            cleanup_interval_min=config.IMAGEKIT_CLEANUP_INTERVAL_MIN,
+        )
+        uploader.start()
+
+    pipelines: List[SourcePipeline] = []
+
+    def handle_door_alert(alert_type: str, detail: str) -> None:
+        if uploader is None or not uploader.should_upload("alert"):
+            return
+        title = f"ALERT: {alert_type}" + (f" ({detail})" if detail else "")
+        for p in list(pipelines):
+            raw_frame, snap_results = p.get_snapshot()
+            if raw_frame is None:
+                continue
+            annotated = annotate_event_frame(
+                frame=raw_frame,
+                results=snap_results,
+                source_id=p.source_id,
+                event_title=title,
+                banner_color=(0, 0, 200),
+            )
+            uploader.enqueue(
+                frame=annotated,
+                event_type="alert",
+                event_label=alert_type,
+                source_id=p.source_id,
+                tags=("security_alert", detail) if detail else ("security_alert",),
+            )
 
     mqtt_client: Optional[VisionMqttClient] = None
     if not args.dry_run:
@@ -225,92 +471,143 @@ def main() -> int:
             topic=config.TOPIC_VISION_RESULT,
             client_id=config.MQTT_CLIENT_ID,
             keepalive=config.MQTT_KEEPALIVE,
+            alert_topic=config.TOPIC_DOOR_ALERT,
+            on_door_alert=handle_door_alert if uploader is not None else None,
         )
         mqtt_client.start()
     else:
         logger.info("Mode --dry-run aktif: payload hanya dicetak ke log, tidak dikirim ke MQTT.")
 
-    active_source: Union[int, str] = video_source
-    cap = open_video_capture(active_source)
-    if not cap.isOpened() and isinstance(active_source, str) and allow_fallback:
-        logger.warning(
-            "Gagal membuka stream '%s'. Fallback otomatis ke Webcam Laptop (0)...",
-            active_source,
-        )
-        active_source = 0
-        cap = open_video_capture(active_source)
+    for source_id, spec in parsed_sources:
+        try:
+            src = build_image_source(spec, allow_fallback=allow_fallback)
+        except ValueError as exc:
+            logger.error("[%s] Konfigurasi sumber tidak valid: %s", source_id, exc)
+            continue
 
-    if not cap.isOpened():
-        logger.error("Gagal membuka sumber video: %s", active_source)
+        tracker = ConfirmationTracker(
+            confirm_frames=config.CONFIRM_FRAMES,
+            cooldown_ms=config.PUBLISH_COOLDOWN_MS,
+            source_id=source_id,
+        )
+        pipeline = SourcePipeline(source_id=source_id, image_source=src, tracker=tracker)
+        if pipeline.start():
+            pipelines.append(pipeline)
+            logger.info("Sumber aktif: [%s] -> %s", source_id, src.label)
+        else:
+            logger.error("Gagal membuka sumber [%s]: %s", source_id, spec)
+
+    if not pipelines:
+        logger.error("Tidak ada sumber gambar yang berhasil dibuka.")
         if mqtt_client:
             mqtt_client.stop()
         return 1
 
-    source_label = "WEBCAM:0" if active_source == 0 else str(active_source)
     logger.info(
-        "Vision Node berjalan | source=%s | threshold=%.3f | confirm=%d frames | cooldown=%d ms",
-        source_label,
+        "Vision Node berjalan (%d sumber) | threshold=%.3f | confirm=%d frames | cooldown=%d ms",
+        len(pipelines),
         args.threshold,
         config.CONFIRM_FRAMES,
         config.PUBLISH_COOLDOWN_MS,
     )
 
     window_name = "SmartAccess Vision Node (YuNet + SFace)"
-    prev_time = time.monotonic()
-    fps = 0.0
-    read_failures = 0
 
     try:
         while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                read_failures += 1
-                if read_failures >= 15:
-                    logger.warning(
-                        "Stream '%s' terputus. Mencoba reconnect dalam %.1f detik...",
-                        active_source,
-                        config.STREAM_RECONNECT_DELAY_SEC,
+            any_frame_processed = False
+
+            for pipeline in pipelines:
+                frame = pipeline.take_latest_frame()
+                if frame is None:
+                    continue
+
+                any_frame_processed = True
+                now = time.monotonic()
+                dt = now - pipeline.prev_time
+                if dt > 0:
+                    pipeline.fps = (
+                        0.9 * pipeline.fps + 0.1 * (1.0 / dt)
+                        if pipeline.fps > 0
+                        else (1.0 / dt)
                     )
-                    cap.release()
-                    time.sleep(config.STREAM_RECONNECT_DELAY_SEC)
-                    cap = open_video_capture(active_source)
-                    if not cap.isOpened() and isinstance(active_source, str) and allow_fallback:
-                        logger.warning("Reconnect stream gagal. Fallback ke Webcam Laptop (0).")
-                        active_source = 0
-                        source_label = "WEBCAM:0"
-                        cap = open_video_capture(active_source)
-                    read_failures = 0
-                else:
-                    time.sleep(0.05)
-                continue
+                pipeline.prev_time = now
 
-            read_failures = 0
-            now = time.monotonic()
-            dt = now - prev_time
-            if dt > 0:
-                fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
-            prev_time = now
+                results = recognizer.recognize_faces(frame)
+                pipeline.record_snapshot(frame, results)
+                pipeline.upload_gate.observe_frame(results, now_sec=now)
+                payloads = pipeline.tracker.update(results, now_ms=now * 1000.0)
 
-            results = recognizer.recognize_faces(frame)
-            payload = tracker.update(results, now_ms=now * 1000.0)
+                results_by_user = {}
+                for res in results:
+                    prev = results_by_user.get(res.user)
+                    if prev is None or (res.score, res.area) > (prev.score, prev.area):
+                        results_by_user[res.user] = res
 
-            if payload is not None:
-                if args.dry_run:
-                    logger.info("[DRY-RUN] %s -> %s", config.TOPIC_VISION_RESULT, payload)
-                elif mqtt_client is not None:
-                    mqtt_client.publish_result(payload)
+                for payload in payloads:
+                    if args.dry_run:
+                        logger.info("[DRY-RUN] %s -> %s", config.TOPIC_VISION_RESULT, payload)
+                    elif mqtt_client is not None:
+                        mqtt_client.publish_result(payload)
+
+                    if uploader is not None:
+                        ev_type = "valid" if payload["face_valid"] else "unknown"
+                        if uploader.should_upload(ev_type):
+                            user_lbl = str(payload["user"])
+                            score_val = float(payload["score"])
+                            matched_res = results_by_user.get(user_lbl)
+                            bbox = matched_res.bbox if matched_res is not None else (0, 0, 0, 0)
+                            reason = pipeline.upload_gate.should_trigger(
+                                label=user_lbl,
+                                bbox=bbox,
+                                frame_shape=frame.shape,
+                                now_sec=now,
+                            )
+                            if reason is None:
+                                continue
+                            title = (
+                                f"FACE_VALID: {user_lbl} ({score_val:.2f}) [{reason}]"
+                                if payload["face_valid"]
+                                else f"UNKNOWN_FACE ({score_val:.2f}) [{reason}]"
+                            )
+                            banner_color = (0, 140, 0) if payload["face_valid"] else (0, 90, 220)
+                            annotated = annotate_event_frame(
+                                frame=frame,
+                                results=results,
+                                source_id=pipeline.source_id,
+                                event_title=title,
+                                banner_color=banner_color,
+                            )
+                            uploader.enqueue(
+                                frame=annotated,
+                                event_type=ev_type,
+                                event_label=user_lbl,
+                                source_id=pipeline.source_id,
+                                tags=(reason,),
+                            )
+
+                if not args.no_gui:
+                    draw_overlay(
+                        frame=frame,
+                        results=results,
+                        tracker=pipeline.tracker,
+                        mqtt_connected=mqtt_client.is_connected if mqtt_client else False,
+                        dry_run=args.dry_run,
+                        fps=pipeline.fps,
+                        source_id=pipeline.source_id,
+                        source_label=pipeline.image_source.label,
+                    )
+                    pipeline.last_display = frame
 
             if not args.no_gui:
-                draw_overlay(
-                    frame=frame,
-                    results=results,
-                    tracker=tracker,
-                    mqtt_connected=mqtt_client.is_connected if mqtt_client else False,
-                    dry_run=args.dry_run,
-                    fps=fps,
-                    source_label=source_label,
-                )
-                cv2.imshow(window_name, frame)
+                tiles = [
+                    p.last_display
+                    if p.last_display is not None
+                    else make_placeholder_tile(p.source_id, p.image_source.label)
+                    for p in pipelines
+                ]
+                canvas = compose_grid(tiles)
+                cv2.imshow(window_name, canvas)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     logger.info("Berhenti atas permintaan pengguna.")
@@ -318,17 +615,25 @@ def main() -> int:
                 if key == ord("r"):
                     logger.info("Memuat ulang dataset wajah...")
                     summary = recognizer.load_dataset()
-                    tracker.reset()
+                    for p in pipelines:
+                        p.tracker.reset()
+                        p.upload_gate.reset()
                     logger.info("Dataset diperbarui: %s", summary)
+
+            if not any_frame_processed:
+                time.sleep(0.01)
 
     except KeyboardInterrupt:
         logger.info("Dihentikan via Ctrl+C.")
     finally:
-        cap.release()
+        for p in pipelines:
+            p.stop()
         if not args.no_gui:
             cv2.destroyAllWindows()
         if mqtt_client is not None:
             mqtt_client.stop()
+        if uploader is not None:
+            uploader.stop()
         logger.info("Vision Node selesai dengan bersih.")
 
     return 0

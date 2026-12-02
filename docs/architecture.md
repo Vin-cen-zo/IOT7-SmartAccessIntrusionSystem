@@ -64,7 +64,7 @@ Seluruh komunikasi menggunakan **QoS 0** (`PubSubClient` pada ESP32 hanya menduk
 ### Skema 5 Topik MQTT
 | Topik | Arah | `retain` | Payload JSON Final | Catatan |
 | :--- | :--- | :---: | :--- | :--- |
-| `security/vision/result` | Laptop → ESP32 #1 | **`false`** | `{"face_valid":true,"user":"andi","score":0.62}` | Publish tiap 5 frame berturut-turut + cooldown `3000 ms` |
+| `security/vision/result` | Laptop → ESP32 #1 | **`false`** | `{"face_valid":true,"user":"andi","score":0.62,"source":"cam_1"}` | Publish per `(source, user)` tiap 5 frame berturut-turut + cooldown `3000 ms`; field `"source"` opsional & *backward-compatible* dengan ESP32 #1 |
 | `security/door/status` | ESP32 #1 → ESP32 #2 | **`true`** | `{"state":"ARMED","user":"none","door_open":false}` | Sinkronisasi state; boleh di-retain agar Hub langsung sinkron |
 | `security/door/alert` | ESP32 #1 → ESP32 #2 | **`false`** | `{"type":"FORCED_ENTRY","detail":"reed_opened"}` | Alert prioritas tinggi (3 tipe enum resmi) |
 | `security/door/heartbeat` | ESP32 #1 → ESP32 #2 | **`false`** | `{"uptime":120,"state":"ARMED"}` | Sinyal hidup berkala setiap `2000 ms` |
@@ -272,12 +272,24 @@ Template `include/secrets.example.h` (di-commit ke repo; tiap anggota menyalin m
 - **API MQTT Python**: Wajib memakai `paho-mqtt` v2: `mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)`.
 - **Model Face Recognition**: **OpenCV YuNet** (`face_detection_yunet_2023mar.onnx`) + **OpenCV SFace** (`face_recognition_sface_2021dec.onnx`), keduanya tersedia di OpenCV Zoo. Ambang cosine similarity default: **`SFACE_COSINE_THRESHOLD = 0.363`**.
 - **Struktur Dataset**: Simpan di `vision_node/dataset/<username>/*.jpg` dengan `<username>` lowercase ASCII tanpa spasi dan **3–5 foto wajah jelas per user**. Hitung embedding semua foto saat startup dan simpan skor cosine terbaik per user.
-- **Logika Konfirmasi & Anti-Flood**:
-  - Jika frame memiliki wajah: klasifikasikan `<username>` (bila `cosine_score >= 0.363`, `face_valid = true`) atau `"unknown"` (`face_valid = false`).
-  - Hitung konsistensi label berturut-turut: hanya ketika label yang sama terdeteksi **`5` frame berturut-turut** dan jarak dari publish terakhir `>= 3000 ms`, publish ke `security/vision/result`. Jika tidak ada wajah terdeteksi di frame, reset counter dan **jangan publish**.
-- **Sumber Video Dual-Source**:
-  - Fase development & uji mandiri: `VIDEO_SOURCE = 0` (Webcam bawaan Laptop).
-  - Fase integrasi maket: ubah 1 baris di `vision_node/config.py` ke URL MJPEG ESP32-CAM (`http://<ip-esp32cam>:81/stream`), tetap siap *fallback* instan ke `0`. Jangan menjalankan *face recognition* onboard di ESP32-CAM.
+- **Logika Konfirmasi Multi-Wajah, Multi-Kamera, & Anti-Flood**:
+  - Setiap kamera (`source_id`) menjalankan pipeline konfirmasi independen: seluruh wajah pada frame diklasifikasikan sebagai `<username>` (bila `cosine_score >= 0.363`, `face_valid = true`) atau `"unknown"` (`face_valid = false`).
+  - Jika ada wajah terdaftar (`face_valid = true`) pada frame, hasil `"unknown"` dari bystander ditekan agar tidak membatalkan jendela MFA user yang sah.
+  - Hitung konsistensi label berturut-turut **per `(source_id, user)`**: setiap label yang terdeteksi **`5` frame berturut-turut** dan memenuhi cooldown per-label `>= 3000 ms` akan mem-publish pesan JSON mandiri ke `security/vision/result` (menyertakan `"source": "<source_id>"` secara *backward-compatible*), sehingga beberapa user atau beberapa kamera dapat menghasilkan beberapa hasil keamanan secara bersamaan. Jika tidak ada wajah terdeteksi di frame suatu kamera, reset seluruh counter kamera tersebut dan **jangan publish**.
+- **Abstraksi Sumber Gambar & Multi-Kamera (`ImageSource` di `vision_node/image_source.py`)**:
+  - Pipeline deteksi & pengenalan wajah menerima frame BGR dari satu atau beberapa `ImageSource` secara konkuren (reader thread terpisah per kamera + tampilan preview grid otomatis bila `>= 2` kamera). Konfigurasi via `IMAGE_SOURCES` (dipisah koma, mendukung penamaan opsional `nama=spec`, kompatibel mundur dengan `IMAGE_SOURCE` / `VIDEO_SOURCE`) di `vision_node/config.py`, `vision_node/.env`, atau argumen `--source` berulang:
+    - **Webcam Laptop** (`0` atau `webcam:0`): fase development & uji mandiri, sekaligus target *fallback* otomatis pada mode 1 kamera.
+    - **ESP32-CAM MJPEG Stream** (`http://<ip-esp32cam>:81/stream` atau `mjpeg:http://...`): pembaca stream MJPEG latar belakang yang selalu menyimpan frame JPEG terbaru (*latest-frame*) agar latensi rendah.
+    - **ESP32-CAM HTTP JPEG Snapshot** (`http://<ip-esp32cam>/capture` atau `snapshot:http://...`): polling JPEG berkala untuk mode ESP32-CAM hemat daya / tanpa stream kontinu.
+    - **HTTP Push Endpoint di Laptop** (`http-push://0.0.0.0:8080/frame` atau `push:8080`): ESP32-CAM dapat melakukan `HTTP POST` payload JPEG (`Content-Type: image/jpeg`) ke Laptop; endpoint `GET /health` tersedia untuk pengecekan koneksi.
+    - **File / Folder Uji Lokal** (`file:<path>`): membaca 1 gambar, folder gambar, atau video lokal untuk uji *offline* & pengukuran akurasi AC #1.
+    - **Contoh Multi-Kamera**: `IMAGE_SOURCES=front=http://192.168.43.120:81/stream,side=http://192.168.43.121/capture`.
+  - Jangan menjalankan *face recognition* onboard di ESP32-CAM; seluruh inferensi YuNet + SFace tetap berjalan di Laptop.
+- **Upload Gambar Event Beranotasi ke ImageKit (`vision_node/imagekit_uploader.py`, Opsional)**:
+  - Ketika `IMAGEKIT_PRIVATE_KEY` diisi pada `vision_node/.env` (di-`.gitignore`), Vision Node secara asinkron (*non-blocking* worker queue) mengunggah snapshot beranotasi (bounding box, landmark, skor cosine, ID kamera, timestamp, & banner event) ke ImageKit Upload API (`POST https://upload.imagekit.io/api/v1/files/upload`).
+  - Pemicu event dapat diatur via `IMAGEKIT_UPLOAD_ON` (`all`, `none`, atau kombinasi `valid,unknown,alert`): mencakup konfirmasi wajah terdaftar (`valid`), wajah tidak dikenal (`unknown`), serta alert intrusi/brute-force dari topik `security/door/alert` (`alert`).
+  - **Penyaringan Event (`UploadEventGate`)**: Untuk menekan frekuensi upload, event wajah hanya diunggah saat orang **pertama kali terdeteksi** (`first_seen`, atau kembali setelah absen `>= IMAGEKIT_PRESENCE_TIMEOUT_SEC`, default `30 dtk`) atau saat terjadi **pergerakan signifikan** (`movement`, perpindahan posisi/skala wajah `>= IMAGEKIT_MOVEMENT_THRESHOLD` setelah jeda minimal `IMAGEKIT_MIN_UPLOAD_INTERVAL_SEC`, default `15 dtk`).
+  - **Pembersihan Retensi Otomatis**: Worker secara berkala (`IMAGEKIT_CLEANUP_INTERVAL_MIN`, default `60 mnt`) menghapus gambar pada `IMAGEKIT_FOLDER` yang lebih tua dari `IMAGEKIT_RETENTION_HOURS` (default `24 jam`, set `0` untuk nonaktif) melalui ImageKit List & Batch Delete API.
 
 ---
 

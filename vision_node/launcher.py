@@ -60,16 +60,22 @@ def save_env_values(
     env_path: Path,
     broker_ip: str,
     broker_port: str,
-    video_source: str,
+    image_sources: str,
     threshold: str,
+    imagekit_private_key: str = "",
+    imagekit_folder: str = "/smart-access/events",
+    imagekit_upload_on: str = "all",
 ) -> None:
     """Tulis konfigurasi lokal ke `vision_node/.env` (file sudah di-.gitignore)."""
     content = (
         "# Konfigurasi lokal Vision Node (di-.gitignore)\n"
         f"MQTT_BROKER_IP={broker_ip}\n"
         f"MQTT_BROKER_PORT={broker_port}\n"
-        f"VIDEO_SOURCE={video_source}\n"
+        f"IMAGE_SOURCES={image_sources}\n"
         f"SFACE_COSINE_THRESHOLD={threshold}\n"
+        f"IMAGEKIT_PRIVATE_KEY={imagekit_private_key}\n"
+        f"IMAGEKIT_FOLDER={imagekit_folder}\n"
+        f"IMAGEKIT_UPLOAD_ON={imagekit_upload_on}\n"
     )
     env_path.write_text(content, encoding="utf-8")
 
@@ -109,10 +115,17 @@ def print_header() -> None:
     print(f"  Python   : {venv_tag} ({py_exe})")
     print(f"  Models   : {model_status}")
     print(f"  Dataset  : {users_str}")
+    sources_display = ",".join(config.IMAGE_SOURCES)
+    ik_status = (
+        f"AKTIF ({config.IMAGEKIT_UPLOAD_ON} -> {config.IMAGEKIT_FOLDER})"
+        if config.IMAGEKIT_PRIVATE_KEY
+        else "NONAKTIF (isi IMAGEKIT_PRIVATE_KEY di .env)"
+    )
     print(
         f"  Config   : MQTT={config.MQTT_BROKER_IP}:{config.MQTT_BROKER_PORT} | "
-        f"SRC={config.VIDEO_SOURCE} | THR={config.SFACE_COSINE_THRESHOLD}"
+        f"SRC={sources_display} | THR={config.SFACE_COSINE_THRESHOLD}"
     )
+    print(f"  ImageKit : {ik_status}")
     print("-" * 64)
     print("  [1] Jalankan Vision Node (MQTT Live)")
     print("  [2] Jalankan Vision Node (Dry-Run / Uji Lokal Tanpa Broker)")
@@ -139,7 +152,11 @@ def action_run_vision(dry_run: bool = False, no_gui: bool = False) -> None:
 
     custom = input("Override source/broker? (y/N): ").strip().lower()
     if custom == "y":
-        source = prompt_default("Video source (0 atau URL MJPEG)", str(config.VIDEO_SOURCE))
+        default_src = ",".join(config.IMAGE_SOURCES)
+        source = prompt_default(
+            "Image source(s) (pisahkan koma untuk multi-kamera, mis. front=0,side=http://...)",
+            default_src,
+        )
         cmd.extend(["--source", source])
         if not dry_run:
             broker = prompt_default("MQTT Broker IP", config.MQTT_BROKER_IP)
@@ -202,10 +219,26 @@ def action_configure_env() -> None:
     print(f"\nMengatur konfigurasi lokal: {env_path}")
     broker_ip = prompt_default("MQTT_BROKER_IP", config.MQTT_BROKER_IP)
     broker_port = prompt_default("MQTT_BROKER_PORT", str(config.MQTT_BROKER_PORT))
-    video_source = prompt_default("VIDEO_SOURCE", str(config.VIDEO_SOURCE))
+    image_sources = prompt_default("IMAGE_SOURCES", ",".join(config.IMAGE_SOURCES))
     threshold = prompt_default("SFACE_COSINE_THRESHOLD", str(config.SFACE_COSINE_THRESHOLD))
+    ik_key = prompt_default(
+        "IMAGEKIT_PRIVATE_KEY (kosongkan untuk nonaktif)", config.IMAGEKIT_PRIVATE_KEY
+    )
+    ik_folder = prompt_default("IMAGEKIT_FOLDER", config.IMAGEKIT_FOLDER)
+    ik_upload_on = prompt_default(
+        "IMAGEKIT_UPLOAD_ON (all/none/valid,unknown,alert)", config.IMAGEKIT_UPLOAD_ON
+    )
 
-    save_env_values(env_path, broker_ip, broker_port, video_source, threshold)
+    save_env_values(
+        env_path,
+        broker_ip,
+        broker_port,
+        image_sources,
+        threshold,
+        imagekit_private_key=ik_key,
+        imagekit_folder=ik_folder,
+        imagekit_upload_on=ik_upload_on,
+    )
     print(f"[OK] Konfigurasi disimpan ke {env_path}.")
     print("[INFO] Restart launcher agar nilai header memperbarui konfigurasi terbaru.")
 
