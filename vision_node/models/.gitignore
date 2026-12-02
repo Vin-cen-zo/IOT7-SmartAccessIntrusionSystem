@@ -1,0 +1,3 @@
+# Model ONNX diunduh via `python download_models.py` (tidak perlu di-commit ke Git)
+*.onnx
+*.part
