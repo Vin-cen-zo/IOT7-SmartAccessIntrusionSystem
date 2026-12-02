@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import paho.mqtt.client as mqtt
 
@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 class VisionMqttClient:
-    """Publisher MQTT non-blocking ke topik `security/vision/result`."""
+    """Publisher `security/vision/result` dan subscriber opsional `security/door/alert`."""
 
     def __init__(
         self,
@@ -22,12 +22,16 @@ class VisionMqttClient:
         topic: str = "security/vision/result",
         client_id: str = "vision_node_laptop",
         keepalive: int = 60,
+        alert_topic: Optional[str] = "security/door/alert",
+        on_door_alert: Optional[Callable[[str, str], None]] = None,
     ) -> None:
         self.broker_ip = broker_ip
         self.broker_port = int(broker_port)
         self.topic = topic
         self.client_id = client_id
         self.keepalive = keepalive
+        self.alert_topic = alert_topic
+        self.on_door_alert = on_door_alert
 
         self._connected = threading.Event()
         self._client = mqtt.Client(
@@ -37,6 +41,7 @@ class VisionMqttClient:
         )
         self._client.on_connect = self._on_connect
         self._client.on_disconnect = self._on_disconnect
+        self._client.on_message = self._on_message
         self._client.reconnect_delay_set(min_delay=1, max_delay=10)
 
     @property
@@ -56,6 +61,9 @@ class VisionMqttClient:
             logger.info(
                 "[MQTT] Terhubung ke broker %s:%d", self.broker_ip, self.broker_port
             )
+            if self.alert_topic and self.on_door_alert is not None:
+                client.subscribe(self.alert_topic, qos=0)
+                logger.info("[MQTT] Subscribed ke %s (event upload trigger)", self.alert_topic)
         else:
             self._connected.clear()
             logger.error("[MQTT] Gagal terhubung, reason_code=%s", reason_code)
@@ -70,6 +78,24 @@ class VisionMqttClient:
     ) -> None:
         self._connected.clear()
         logger.warning("[MQTT] Terputus dari broker (reason_code=%s)", reason_code)
+
+    def _on_message(
+        self,
+        client: mqtt.Client,
+        userdata: Any,
+        msg: mqtt.MQTTMessage,
+    ) -> None:
+        if not self.alert_topic or msg.topic != self.alert_topic or self.on_door_alert is None:
+            return
+        try:
+            raw = msg.payload.decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            alert_type = str(data.get("type", "ALERT"))
+            detail = str(data.get("detail", ""))
+            logger.info("[MQTT RX] %s -> type=%s detail=%s", msg.topic, alert_type, detail)
+            self.on_door_alert(alert_type, detail)
+        except Exception as exc:
+            logger.warning("[MQTT RX] Gagal parse payload alert: %s", exc)
 
     def start(self) -> None:
         """Mulai koneksi non-blocking dan thread network loop paho-mqtt."""

@@ -10,7 +10,7 @@ from pathlib import Path
 import cv2
 
 import config
-from main import open_video_capture, parse_source
+from image_source import create_image_source
 from recognizer import is_valid_username, select_largest_face
 
 
@@ -32,8 +32,8 @@ def main() -> int:
     parser.add_argument(
         "--source",
         type=str,
-        default=str(config.VIDEO_SOURCE),
-        help="Index webcam (0) atau URL stream",
+        default=str(config.IMAGE_SOURCE),
+        help="Sumber gambar (0 / webcam:0, URL ESP32-CAM MJPEG/snapshot, atau http-push)",
     )
     parser.add_argument(
         "--auto",
@@ -70,9 +70,15 @@ def main() -> int:
         top_k=config.YUNET_TOP_K,
     )
 
-    cap = open_video_capture(parse_source(args.source))
-    if not cap.isOpened():
-        print(f"[ERROR] Gagal membuka kamera: {args.source}", file=sys.stderr)
+    image_source = create_image_source(
+        args.source,
+        width=config.CAMERA_WIDTH,
+        height=config.CAMERA_HEIGHT,
+        timeout_sec=config.SOURCE_TIMEOUT_SEC,
+        poll_interval_ms=config.SNAPSHOT_POLL_INTERVAL_MS,
+    )
+    if not image_source.open():
+        print(f"[ERROR] Gagal membuka sumber gambar: {args.source}", file=sys.stderr)
         return 1
 
     existing = len(list(user_dir.glob("*.jpg")))
@@ -80,13 +86,15 @@ def main() -> int:
     last_capture_time = 0.0
     input_size = (320, 320)
 
-    print(f"Enroll user '{args.user}' -> target {args.count} foto di {user_dir}")
+    print(f"Enroll user '{args.user}' dari {image_source.label} -> target {args.count} foto di {user_dir}")
     print("Tekan [SPACE] untuk simpan foto (atau mode --auto), [Q] untuk batal.")
 
     try:
         while captured < args.count:
-            ok, frame = cap.read()
-            if not ok or frame is None:
+            frame = image_source.read()
+            if frame is None:
+                if (cv2.waitKey(1) & 0xFF) in (ord("q"), 27):
+                    break
                 continue
 
             h, w = frame.shape[:2]
@@ -138,7 +146,7 @@ def main() -> int:
                 last_capture_time = now
                 print(f"[SAVED] {out_path} ({captured}/{args.count})")
     finally:
-        cap.release()
+        image_source.close()
         cv2.destroyAllWindows()
 
     print(f"Selesai: {captured} foto tersimpan untuk user '{args.user}'.")

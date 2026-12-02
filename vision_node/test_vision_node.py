@@ -2,17 +2,42 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
+import threading
+import time
 import unittest
+import urllib.request
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 
 import config
 from confirmation import ConfirmationTracker, RecognitionResult
+from image_source import (
+    FallbackImageSource,
+    FileImageSource,
+    HttpPushSource,
+    HttpSnapshotSource,
+    ImageSource,
+    MjpegStreamSource,
+    WebcamSource,
+    create_image_source,
+    parse_source_specs,
+)
+from imagekit_uploader import (
+    ImageKitUploader,
+    UploadEventGate,
+    UploadResult,
+    parse_upload_triggers,
+)
 from launcher import get_dataset_summary, resolve_python_executable, save_env_values
+from main import SourcePipeline, annotate_event_frame, compose_grid
 from mqtt_client import VisionMqttClient
 from recognizer import FaceRecognizer, is_valid_username, select_largest_face
 
@@ -33,16 +58,16 @@ class TestUsernameValidation(unittest.TestCase):
 
 class TestConfirmationTracker(unittest.TestCase):
     def test_requires_five_consecutive_frames_before_publish(self) -> None:
-        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000, source_id="cam_1")
         res = RecognitionResult(face_valid=True, user="andi", score=0.62345)
 
         for i in range(4):
-            self.assertIsNone(tracker.update([res], now_ms=1000.0 + i * 33.0))
+            self.assertEqual(tracker.update([res], now_ms=1000.0 + i * 33.0), [])
 
-        payload = tracker.update([res], now_ms=1200.0)
+        payloads = tracker.update([res], now_ms=1200.0)
         self.assertEqual(
-            payload,
-            {"face_valid": True, "user": "andi", "score": 0.6234},
+            payloads,
+            [{"face_valid": True, "user": "andi", "score": 0.6234, "source": "cam_1"}],
         )
 
     def test_no_face_resets_counter_and_never_publishes(self) -> None:
@@ -50,17 +75,15 @@ class TestConfirmationTracker(unittest.TestCase):
         res = RecognitionResult(face_valid=True, user="andi", score=0.55)
 
         for _ in range(4):
-            self.assertIsNone(tracker.update([res], now_ms=1000.0))
+            self.assertEqual(tracker.update([res], now_ms=1000.0), [])
 
-        # No face resets streak
-        self.assertIsNone(tracker.update([], now_ms=1050.0))
+        self.assertEqual(tracker.update([], now_ms=1050.0), [])
         self.assertEqual(tracker.consecutive_count, 0)
         self.assertIsNone(tracker.current_label)
 
-        # Must see 5 full frames again
         for _ in range(4):
-            self.assertIsNone(tracker.update([res], now_ms=1100.0))
-        self.assertIsNotNone(tracker.update([res], now_ms=1200.0))
+            self.assertEqual(tracker.update([res], now_ms=1100.0), [])
+        self.assertEqual(len(tracker.update([res], now_ms=1200.0)), 1)
 
     def test_label_change_resets_streak(self) -> None:
         tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
@@ -68,45 +91,41 @@ class TestConfirmationTracker(unittest.TestCase):
         unknown = RecognitionResult(face_valid=False, user="unknown", score=0.2)
 
         for _ in range(4):
-            self.assertIsNone(tracker.update([andi], now_ms=1000.0))
+            self.assertEqual(tracker.update([andi], now_ms=1000.0), [])
 
-        # Switch to unknown resets to 1
-        self.assertIsNone(tracker.update([unknown], now_ms=1100.0))
+        self.assertEqual(tracker.update([unknown], now_ms=1100.0), [])
         self.assertEqual(tracker.consecutive_count, 1)
         self.assertEqual(tracker.current_label, "unknown")
 
         for _ in range(3):
-            self.assertIsNone(tracker.update([unknown], now_ms=1200.0))
+            self.assertEqual(tracker.update([unknown], now_ms=1200.0), [])
 
-        payload = tracker.update([unknown], now_ms=1300.0)
+        payloads = tracker.update([unknown], now_ms=1300.0)
         self.assertEqual(
-            payload,
-            {"face_valid": False, "user": "unknown", "score": 0.2},
+            payloads,
+            [{"face_valid": False, "user": "unknown", "score": 0.2}],
         )
 
-    def test_cooldown_blocks_publish_until_3000ms_elapsed(self) -> None:
+    def test_cooldown_blocks_same_user_until_3000ms_elapsed(self) -> None:
         tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
         res = RecognitionResult(face_valid=True, user="budi", score=0.51)
 
-        # First publish at t=1000 ms
         for _ in range(4):
             tracker.update([res], now_ms=900.0)
         first = tracker.update([res], now_ms=1000.0)
-        self.assertIsNotNone(first)
+        self.assertEqual(len(first), 1)
 
-        # 5 more frames at t=2500 ms (only 1500 ms elapsed) -> blocked
         for _ in range(5):
-            self.assertIsNone(tracker.update([res], now_ms=2500.0))
+            self.assertEqual(tracker.update([res], now_ms=2500.0), [])
 
-        # At t=4000 ms (3000 ms elapsed) -> allowed
         second = tracker.update([res], now_ms=4000.0)
         self.assertEqual(
             second,
-            {"face_valid": True, "user": "budi", "score": 0.51},
+            [{"face_valid": True, "user": "budi", "score": 0.51}],
         )
 
     def test_multiface_valid_user_not_blocked_by_unknown_bystander(self) -> None:
-        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000, source_id="front")
         andi = RecognitionResult(
             face_valid=True, user="andi", score=0.61, bbox=(10, 10, 100, 100)
         )
@@ -114,28 +133,24 @@ class TestConfirmationTracker(unittest.TestCase):
             face_valid=False, user="unknown", score=0.22, bbox=(200, 20, 140, 140)
         )
 
-        # Bystander appears alone for 4 frames first
         for i in range(4):
-            self.assertIsNone(tracker.update([bystander], now_ms=100.0 + i * 30.0))
+            self.assertEqual(tracker.update([bystander], now_ms=100.0 + i * 30.0), [])
 
-        # Frame 5: authorized user enters alongside bystander -> bystander must NOT publish unknown
-        self.assertIsNone(tracker.update([bystander, andi], now_ms=300.0))
+        self.assertEqual(tracker.update([bystander, andi], now_ms=300.0), [])
 
-        # 3 more frames with both present (andi at 4/5)
         for i in range(3):
-            self.assertIsNone(
-                tracker.update([bystander, andi], now_ms=350.0 + i * 30.0)
+            self.assertEqual(
+                tracker.update([bystander, andi], now_ms=350.0 + i * 30.0), []
             )
 
-        # Frame 9: andi reaches 5/5 -> publishes andi, never unknown
-        payload = tracker.update([bystander, andi], now_ms=500.0)
+        payloads = tracker.update([bystander, andi], now_ms=500.0)
         self.assertEqual(
-            payload,
-            {"face_valid": True, "user": "andi", "score": 0.61},
+            payloads,
+            [{"face_valid": True, "user": "andi", "score": 0.61, "source": "front"}],
         )
 
-    def test_multiface_two_valid_users_picks_highest_score(self) -> None:
-        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+    def test_multiface_two_valid_users_emit_both_results_sorted_by_score(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000, source_id="lobby")
         andi = RecognitionResult(
             face_valid=True, user="andi", score=0.58, bbox=(10, 10, 100, 100)
         )
@@ -144,14 +159,34 @@ class TestConfirmationTracker(unittest.TestCase):
         )
 
         for i in range(4):
-            self.assertIsNone(tracker.update([andi, budi], now_ms=1000.0 + i * 30.0))
+            self.assertEqual(tracker.update([andi, budi], now_ms=1000.0 + i * 30.0), [])
 
-        # Both reach 5/5 together -> highest score (budi) wins
-        payload = tracker.update([andi, budi], now_ms=1200.0)
+        payloads = tracker.update([andi, budi], now_ms=1200.0)
         self.assertEqual(
-            payload,
-            {"face_valid": True, "user": "budi", "score": 0.72},
+            payloads,
+            [
+                {"face_valid": True, "user": "budi", "score": 0.72, "source": "lobby"},
+                {"face_valid": True, "user": "andi", "score": 0.58, "source": "lobby"},
+            ],
         )
+
+    def test_per_label_cooldown_allows_second_user_while_first_cooling_down(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000, source_id="cam_1")
+        andi = RecognitionResult(face_valid=True, user="andi", score=0.65)
+        budi = RecognitionResult(face_valid=True, user="budi", score=0.70)
+
+        # andi confirms at t=1000 ms (budi enters on frame 3)
+        for i in range(2):
+            self.assertEqual(tracker.update([andi], now_ms=800.0 + i * 30.0), [])
+        for i in range(2):
+            self.assertEqual(tracker.update([andi, budi], now_ms=900.0 + i * 30.0), [])
+        first = tracker.update([andi, budi], now_ms=1000.0)
+        self.assertEqual([p["user"] for p in first], ["andi"])
+
+        # 2 frames later (t=1100 ms, still within andi's 3000 ms cooldown) -> budi hits 5/5 and publishes!
+        self.assertEqual(tracker.update([andi, budi], now_ms=1050.0), [])
+        second = tracker.update([andi, budi], now_ms=1100.0)
+        self.assertEqual([p["user"] for p in second], ["budi"])
 
     def test_multiface_all_unknown_publishes_unknown(self) -> None:
         tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
@@ -163,12 +198,12 @@ class TestConfirmationTracker(unittest.TestCase):
         )
 
         for i in range(4):
-            self.assertIsNone(tracker.update([u1, u2], now_ms=1000.0 + i * 30.0))
+            self.assertEqual(tracker.update([u1, u2], now_ms=1000.0 + i * 30.0), [])
 
-        payload = tracker.update([u1, u2], now_ms=1200.0)
+        payloads = tracker.update([u1, u2], now_ms=1200.0)
         self.assertEqual(
-            payload,
-            {"face_valid": False, "user": "unknown", "score": 0.29},
+            payloads,
+            [{"face_valid": False, "user": "unknown", "score": 0.29}],
         )
 
     def test_multiface_empty_resets_all_streaks(self) -> None:
@@ -180,7 +215,7 @@ class TestConfirmationTracker(unittest.TestCase):
             tracker.update([andi, budi], now_ms=1000.0)
         self.assertEqual(tracker.label_counts, {"andi": 3, "budi": 3})
 
-        self.assertIsNone(tracker.update([], now_ms=1100.0))
+        self.assertEqual(tracker.update([], now_ms=1100.0), [])
         self.assertEqual(tracker.label_counts, {})
         self.assertIsNone(tracker.current_label)
         self.assertEqual(tracker.consecutive_count, 0)
@@ -198,7 +233,7 @@ class TestMqttContract(unittest.TestCase):
             client = VisionMqttClient(broker_ip="127.0.0.1", broker_port=1883)
             client._connected.set()
 
-            payload = {"face_valid": True, "user": "andi", "score": 0.62}
+            payload = {"face_valid": True, "user": "andi", "score": 0.62, "source": "front"}
             ok = client.publish_result(payload)
 
             self.assertTrue(ok)
@@ -255,11 +290,11 @@ class TestLauncherHelpers(unittest.TestCase):
     def test_save_env_values_writes_expected_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_path = Path(tmp) / ".env"
-            save_env_values(env_path, "192.168.43.100", "1883", "0", "0.363")
+            save_env_values(env_path, "192.168.43.100", "1883", "front=0,side=http://ip/capture", "0.363")
             text = env_path.read_text(encoding="utf-8")
             self.assertIn("MQTT_BROKER_IP=192.168.43.100", text)
             self.assertIn("MQTT_BROKER_PORT=1883", text)
-            self.assertIn("VIDEO_SOURCE=0", text)
+            self.assertIn("IMAGE_SOURCES=front=0,side=http://ip/capture", text)
             self.assertIn("SFACE_COSINE_THRESHOLD=0.363", text)
 
     def test_resolve_python_executable_prefers_local_venv(self) -> None:
@@ -269,6 +304,481 @@ class TestLauncherHelpers(unittest.TestCase):
             fake_py.parent.mkdir(parents=True)
             fake_py.write_bytes(b"")
             self.assertEqual(resolve_python_executable(root), str(fake_py))
+
+
+def _make_sample_jpeg(width: int = 64, height: int = 48) -> bytes:
+    img = np.full((height, width, 3), (40, 120, 200), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    return buf.tobytes()
+
+
+class _DummySource(ImageSource):
+    def __init__(self, label_text: str, frames: list, open_ok: bool = True) -> None:
+        self._label = label_text
+        self._frames = list(frames)
+        self._open_ok = open_ok
+        self.closed = False
+
+    @property
+    def label(self) -> str:
+        return self._label
+
+    def open(self) -> bool:
+        return self._open_ok
+
+    def read(self):
+        return self._frames.pop(0) if self._frames else None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class TestImageSources(unittest.TestCase):
+    def test_factory_parses_all_supported_specs(self) -> None:
+        self.assertIsInstance(create_image_source(0), WebcamSource)
+        self.assertIsInstance(create_image_source("webcam:1"), WebcamSource)
+        self.assertIsInstance(
+            create_image_source("http://192.168.43.120:81/stream"), MjpegStreamSource
+        )
+        self.assertIsInstance(
+            create_image_source("mjpeg:http://192.168.43.120/video"), MjpegStreamSource
+        )
+        self.assertIsInstance(
+            create_image_source("http://192.168.43.120/capture"), HttpSnapshotSource
+        )
+        self.assertIsInstance(
+            create_image_source("snapshot:http://192.168.43.120/cam"), HttpSnapshotSource
+        )
+        self.assertIsInstance(
+            create_image_source("http-push://127.0.0.1:8080/frame"), HttpPushSource
+        )
+        self.assertIsInstance(create_image_source("push:9090"), HttpPushSource)
+        self.assertIsInstance(create_image_source("file:dataset/andi"), FileImageSource)
+
+    def test_parse_source_specs_handles_multi_named_and_query_urls(self) -> None:
+        parsed = parse_source_specs(
+            [
+                "front=http://192.168.43.120:81/stream,http://192.168.43.121/capture?res=vga",
+                "front=0",
+            ]
+        )
+        self.assertEqual(
+            parsed,
+            [
+                ("front", "http://192.168.43.120:81/stream"),
+                ("cam_1", "http://192.168.43.121/capture?res=vga"),
+                ("front_2", "0"),
+            ],
+        )
+
+    def test_file_image_source_reads_directory(self) -> None:
+        jpg = _make_sample_jpeg(80, 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.jpg").write_bytes(jpg)
+            (root / "b.jpg").write_bytes(jpg)
+
+            with FileImageSource(root, loop=False) as src:
+                f1 = src.read()
+                f2 = src.read()
+                f3 = src.read()
+                self.assertIsNotNone(f1)
+                self.assertEqual(f1.shape, (60, 80, 3))
+                self.assertIsNotNone(f2)
+                self.assertIsNone(f3)
+
+    def test_http_snapshot_source_fetches_jpeg(self) -> None:
+        jpg = _make_sample_jpeg(64, 48)
+
+        class SnapshotHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(jpg)))
+                self.end_headers()
+                self.wfile.write(jpg)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), SnapshotHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            src = HttpSnapshotSource(f"http://127.0.0.1:{port}/capture", poll_interval_ms=0)
+            self.assertTrue(src.open())
+            frame = src.read()
+            src.close()
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (48, 64, 3))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_mjpeg_stream_source_parses_multipart_frames(self) -> None:
+        jpg = _make_sample_jpeg(64, 48)
+
+        class MjpegHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                for _ in range(3):
+                    part = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n"
+                        + jpg
+                        + b"\r\n"
+                    )
+                    self.wfile.write(part)
+                    self.wfile.flush()
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), MjpegHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            src = MjpegStreamSource(f"http://127.0.0.1:{port}/stream", timeout_sec=2.0)
+            self.assertTrue(src.open())
+            frame = src.read()
+            src.close()
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (48, 64, 3))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_push_source_receives_posted_jpeg(self) -> None:
+        jpg = _make_sample_jpeg(72, 54)
+        src = HttpPushSource(host="127.0.0.1", port=0, path="/frame", wait_timeout_sec=1.0)
+        self.assertTrue(src.open())
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{src.bound_port}/frame",
+                data=jpg,
+                headers={"Content-Type": "image/jpeg"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                self.assertEqual(resp.status, 200)
+
+            frame = src.read()
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.shape, (54, 72, 3))
+        finally:
+            src.close()
+
+    def test_fallback_image_source_switches_when_primary_fails(self) -> None:
+        fallback_frame = np.zeros((32, 32, 3), dtype=np.uint8)
+        primary = _DummySource("PRIMARY", frames=[], open_ok=False)
+        fallback = _DummySource("FALLBACK", frames=[fallback_frame], open_ok=True)
+
+        wrapped = FallbackImageSource(
+            primary=primary,
+            fallback=fallback,
+            max_consecutive_failures=1,
+            reconnect_delay_sec=0.0,
+        )
+        self.assertTrue(wrapped.open())
+        self.assertEqual(wrapped.label, "FALLBACK")
+        frame = wrapped.read()
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.shape, (32, 32, 3))
+        wrapped.close()
+
+
+class TestMultiSourcePipelineAndGrid(unittest.TestCase):
+    def test_compose_grid_dimensions(self) -> None:
+        t = np.zeros((100, 160, 3), dtype=np.uint8)
+        self.assertEqual(compose_grid([t], 320, 180).shape, (100, 160, 3))
+        self.assertEqual(compose_grid([t, t], 320, 180).shape, (180, 640, 3))
+        self.assertEqual(compose_grid([t, t, t], 320, 180).shape, (360, 640, 3))
+        self.assertEqual(compose_grid([t, t, t, t], 320, 180).shape, (360, 640, 3))
+
+    def test_two_source_pipelines_run_concurrently_and_independently(self) -> None:
+        f_front = np.full((40, 50, 3), 10, dtype=np.uint8)
+        f_side = np.full((40, 50, 3), 200, dtype=np.uint8)
+
+        p1 = SourcePipeline(
+            source_id="front",
+            image_source=_DummySource("FRONT", frames=[f_front]),
+            tracker=ConfirmationTracker(confirm_frames=1, cooldown_ms=0, source_id="front"),
+        )
+        p2 = SourcePipeline(
+            source_id="side",
+            image_source=_DummySource("SIDE", frames=[f_side]),
+            tracker=ConfirmationTracker(confirm_frames=1, cooldown_ms=0, source_id="side"),
+        )
+        self.assertTrue(p1.start())
+        self.assertTrue(p2.start())
+        try:
+            deadline = time.monotonic() + 1.0
+            got1 = got2 = None
+            while time.monotonic() < deadline and (got1 is None or got2 is None):
+                if got1 is None:
+                    got1 = p1.take_latest_frame()
+                if got2 is None:
+                    got2 = p2.take_latest_frame()
+                time.sleep(0.01)
+
+            self.assertIsNotNone(got1)
+            self.assertIsNotNone(got2)
+            self.assertEqual(int(got1[0, 0, 0]), 10)
+            self.assertEqual(int(got2[0, 0, 0]), 200)
+
+            res1 = p1.tracker.update([RecognitionResult(True, "andi", 0.61)], now_ms=1000.0)
+            res2 = p2.tracker.update([RecognitionResult(True, "budi", 0.74)], now_ms=1000.0)
+            self.assertEqual(res1[0]["source"], "front")
+            self.assertEqual(res2[0]["source"], "side")
+        finally:
+            p1.stop()
+            p2.stop()
+
+
+class TestImageKitUploaderAndAlerts(unittest.TestCase):
+    def test_parse_upload_triggers(self) -> None:
+        self.assertEqual(parse_upload_triggers("all"), {"valid", "unknown", "alert"})
+        self.assertEqual(parse_upload_triggers("none"), set())
+        self.assertEqual(parse_upload_triggers("unknown,alert"), {"unknown", "alert"})
+
+    def test_annotate_event_frame_does_not_mutate_input_and_draws_banner(self) -> None:
+        raw = np.zeros((120, 240, 3), dtype=np.uint8)
+        res = RecognitionResult(
+            face_valid=True,
+            user="andi",
+            score=0.67,
+            bbox=(40, 50, 60, 60),
+            landmarks=((55, 70), (85, 70), (70, 82), (60, 95), (80, 95)),
+        )
+        annotated = annotate_event_frame(
+            frame=raw,
+            results=[res],
+            source_id="front",
+            event_title="FACE_VALID: andi (0.67)",
+            banner_color=(0, 140, 0),
+        )
+        # Input frame untouched
+        self.assertEqual(int(raw.sum()), 0)
+        # Annotated frame has top banner + drawings
+        self.assertEqual(annotated.shape, raw.shape)
+        self.assertGreater(int(annotated.sum()), 0)
+        self.assertEqual(tuple(int(c) for c in annotated[0, 0]), (0, 140, 0))
+
+    def test_async_imagekit_upload_sends_basic_auth_and_multipart_jpeg(self) -> None:
+        received = {}
+        done = threading.Event()
+
+        class MockImageKitHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                received["auth"] = self.headers.get("Authorization", "")
+                received["content_type"] = self.headers.get("Content-Type", "")
+                received["body"] = self.rfile.read(length).decode("utf-8", errors="replace")
+
+                resp = json.dumps(
+                    {
+                        "fileId": "ik_test_123",
+                        "url": "https://ik.imagekit.io/demo/smart-access/events/test.jpg",
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), MockImageKitHandler)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        results: list[UploadResult] = []
+
+        def on_res(r: UploadResult) -> None:
+            results.append(r)
+            done.set()
+
+        uploader = ImageKitUploader(
+            private_key="private_secret_key",
+            upload_url=f"http://127.0.0.1:{port}/api/v1/files/upload",
+            folder="/smart-access/events",
+            upload_on="unknown,alert",
+            retention_hours=0.0,
+            timeout_sec=3.0,
+            on_result=on_res,
+        )
+        uploader.start()
+        try:
+            frame = np.full((64, 96, 3), (30, 60, 180), dtype=np.uint8)
+            # "valid" is filtered out by upload_on="unknown,alert"
+            self.assertFalse(uploader.enqueue(frame, "valid", "andi", "front"))
+            # "alert" is accepted and uploaded asynchronously
+            self.assertTrue(
+                uploader.enqueue(
+                    frame, "alert", "FORCED_ENTRY", "front", tags=("reed_opened",)
+                )
+            )
+            self.assertTrue(done.wait(timeout=3.0))
+
+            expected_auth = "Basic " + base64.b64encode(b"private_secret_key:").decode("ascii")
+            self.assertEqual(received["auth"], expected_auth)
+            self.assertIn("multipart/form-data; boundary=", received["content_type"])
+            self.assertIn('name="folder"\r\n\r\n/smart-access/events', received["body"])
+            self.assertIn("data:image/jpeg;base64,", received["body"])
+            self.assertIn("FORCED_ENTRY", received["body"])
+            self.assertIn("reed_opened", received["body"])
+
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].ok)
+            self.assertEqual(results[0].file_id, "ik_test_123")
+        finally:
+            uploader.stop()
+            server.shutdown()
+            server.server_close()
+
+    def test_mqtt_client_dispatches_door_alert_callback(self) -> None:
+        alerts = []
+        with patch("mqtt_client.mqtt.Client"):
+            client = VisionMqttClient(
+                broker_ip="127.0.0.1",
+                on_door_alert=lambda t, d: alerts.append((t, d)),
+            )
+            fake_msg = MagicMock()
+            fake_msg.topic = "security/door/alert"
+            fake_msg.payload = b'{"type":"FORCED_ENTRY","detail":"reed_opened"}'
+            client._on_message(None, None, fake_msg)
+
+        self.assertEqual(alerts, [("FORCED_ENTRY", "reed_opened")])
+
+    def test_upload_event_gate_first_seen_movement_and_absence(self) -> None:
+        gate = UploadEventGate(
+            min_upload_interval_sec=15.0,
+            presence_timeout_sec=30.0,
+            movement_threshold=0.15,
+            area_change_threshold=0.35,
+        )
+        shape = (480, 640, 3)
+
+        # 1. First time detected -> triggers first_seen
+        self.assertEqual(
+            gate.should_trigger("andi", (100, 100, 100, 100), shape, now_sec=100.0),
+            "first_seen",
+        )
+
+        # 2. Person stays still for 20s -> never re-triggers
+        self.assertIsNone(
+            gate.should_trigger("andi", (105, 102, 100, 100), shape, now_sec=105.0)
+        )
+        self.assertIsNone(
+            gate.should_trigger("andi", (108, 104, 100, 100), shape, now_sec=120.0)
+        )
+
+        # 3. Significant movement BEFORE 15s since last upload -> suppressed
+        # (Use a second label to test interval enforcement cleanly)
+        self.assertEqual(
+            gate.should_trigger("budi", (50, 50, 100, 100), shape, now_sec=100.0),
+            "first_seen",
+        )
+        self.assertIsNone(
+            gate.should_trigger("budi", (350, 250, 100, 100), shape, now_sec=110.0)
+        )
+
+        # 4. Significant movement AFTER 15s -> triggers movement
+        self.assertEqual(
+            gate.should_trigger("andi", (350, 220, 100, 100), shape, now_sec=125.0),
+            "movement",
+        )
+
+        # 5. Person absent >= 30s then returns -> triggers first_seen again
+        self.assertEqual(
+            gate.should_trigger("andi", (350, 220, 100, 100), shape, now_sec=160.0),
+            "first_seen",
+        )
+
+    def test_cleanup_old_files_deletes_only_expired_images(self) -> None:
+        deleted_batches = []
+        auth_headers = []
+
+        class MockImageKitApiHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                auth_headers.append(self.headers.get("Authorization", ""))
+                files = [
+                    {
+                        "fileId": "old_1",
+                        "name": "old_1.jpg",
+                        "createdAt": "2026-12-01T00:00:00.000Z",
+                    },
+                    {
+                        "fileId": "old_2",
+                        "name": "old_2.jpg",
+                        "createdAt": "2026-12-01T08:00:00.000Z",
+                    },
+                    {
+                        "fileId": "fresh_1",
+                        "name": "fresh_1.jpg",
+                        "createdAt": "2026-12-02T09:00:00.000Z",
+                    },
+                ]
+                body = json.dumps(files).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                auth_headers.append(self.headers.get("Authorization", ""))
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                deleted_batches.append(payload.get("fileIds", []))
+                body = json.dumps({"successfullyDeletedFileIds": payload.get("fileIds", [])}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), MockImageKitApiHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            uploader = ImageKitUploader(
+                private_key="private_secret_key",
+                api_url=f"http://127.0.0.1:{port}/v1",
+                folder="/smart-access/events",
+                retention_hours=24.0,
+                timeout_sec=3.0,
+            )
+            now_utc = datetime(2026, 12, 2, 10, 0, 0, tzinfo=timezone.utc)
+            deleted = uploader.cleanup_old_files(now_utc=now_utc)
+
+            self.assertEqual(deleted, 2)
+            self.assertEqual(deleted_batches, [["old_1", "old_2"]])
+            expected_auth = "Basic " + base64.b64encode(b"private_secret_key:").decode("ascii")
+            self.assertEqual(auth_headers, [expected_auth, expected_auth])
+
+            # Disabled retention (<= 0) does nothing
+            disabled = ImageKitUploader(
+                private_key="private_secret_key",
+                api_url=f"http://127.0.0.1:{port}/v1",
+                retention_hours=0.0,
+            )
+            self.assertEqual(disabled.cleanup_old_files(now_utc=now_utc), 0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":
