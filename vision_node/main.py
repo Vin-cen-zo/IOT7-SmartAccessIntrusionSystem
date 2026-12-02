@@ -291,8 +291,8 @@ def main() -> int:
                 fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
             prev_time = now
 
-            results = recognizer.recognize_all_faces(frame)
-            payload = tracker.update_many(results, now_ms=now * 1000.0)
+            results = recognizer.recognize_faces(frame)
+            payload = tracker.update(results, now_ms=now * 1000.0)
 
             if payload is not None:
                 if args.dry_run:

@@ -34,9 +34,9 @@ class TestConfirmationTracker(unittest.TestCase):
         res = RecognitionResult(face_valid=True, user="andi", score=0.62345)
 
         for i in range(4):
-            self.assertIsNone(tracker.update(res, now_ms=1000.0 + i * 33.0))
+            self.assertIsNone(tracker.update([res], now_ms=1000.0 + i * 33.0))
 
-        payload = tracker.update(res, now_ms=1200.0)
+        payload = tracker.update([res], now_ms=1200.0)
         self.assertEqual(
             payload,
             {"face_valid": True, "user": "andi", "score": 0.6234},
@@ -47,17 +47,17 @@ class TestConfirmationTracker(unittest.TestCase):
         res = RecognitionResult(face_valid=True, user="andi", score=0.55)
 
         for _ in range(4):
-            self.assertIsNone(tracker.update(res, now_ms=1000.0))
+            self.assertIsNone(tracker.update([res], now_ms=1000.0))
 
         # No face resets streak
-        self.assertIsNone(tracker.update(None, now_ms=1050.0))
+        self.assertIsNone(tracker.update([], now_ms=1050.0))
         self.assertEqual(tracker.consecutive_count, 0)
         self.assertIsNone(tracker.current_label)
 
         # Must see 5 full frames again
         for _ in range(4):
-            self.assertIsNone(tracker.update(res, now_ms=1100.0))
-        self.assertIsNotNone(tracker.update(res, now_ms=1200.0))
+            self.assertIsNone(tracker.update([res], now_ms=1100.0))
+        self.assertIsNotNone(tracker.update([res], now_ms=1200.0))
 
     def test_label_change_resets_streak(self) -> None:
         tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
@@ -65,17 +65,17 @@ class TestConfirmationTracker(unittest.TestCase):
         unknown = RecognitionResult(face_valid=False, user="unknown", score=0.2)
 
         for _ in range(4):
-            self.assertIsNone(tracker.update(andi, now_ms=1000.0))
+            self.assertIsNone(tracker.update([andi], now_ms=1000.0))
 
         # Switch to unknown resets to 1
-        self.assertIsNone(tracker.update(unknown, now_ms=1100.0))
+        self.assertIsNone(tracker.update([unknown], now_ms=1100.0))
         self.assertEqual(tracker.consecutive_count, 1)
         self.assertEqual(tracker.current_label, "unknown")
 
         for _ in range(3):
-            self.assertIsNone(tracker.update(unknown, now_ms=1200.0))
+            self.assertIsNone(tracker.update([unknown], now_ms=1200.0))
 
-        payload = tracker.update(unknown, now_ms=1300.0)
+        payload = tracker.update([unknown], now_ms=1300.0)
         self.assertEqual(
             payload,
             {"face_valid": False, "user": "unknown", "score": 0.2},
@@ -87,16 +87,16 @@ class TestConfirmationTracker(unittest.TestCase):
 
         # First publish at t=1000 ms
         for _ in range(4):
-            tracker.update(res, now_ms=900.0)
-        first = tracker.update(res, now_ms=1000.0)
+            tracker.update([res], now_ms=900.0)
+        first = tracker.update([res], now_ms=1000.0)
         self.assertIsNotNone(first)
 
         # 5 more frames at t=2500 ms (only 1500 ms elapsed) -> blocked
         for _ in range(5):
-            self.assertIsNone(tracker.update(res, now_ms=2500.0))
+            self.assertIsNone(tracker.update([res], now_ms=2500.0))
 
         # At t=4000 ms (3000 ms elapsed) -> allowed
-        second = tracker.update(res, now_ms=4000.0)
+        second = tracker.update([res], now_ms=4000.0)
         self.assertEqual(
             second,
             {"face_valid": True, "user": "budi", "score": 0.51},
@@ -113,19 +113,19 @@ class TestConfirmationTracker(unittest.TestCase):
 
         # Bystander appears alone for 4 frames first
         for i in range(4):
-            self.assertIsNone(tracker.update_many([bystander], now_ms=100.0 + i * 30.0))
+            self.assertIsNone(tracker.update([bystander], now_ms=100.0 + i * 30.0))
 
         # Frame 5: authorized user enters alongside bystander -> bystander must NOT publish unknown
-        self.assertIsNone(tracker.update_many([bystander, andi], now_ms=300.0))
+        self.assertIsNone(tracker.update([bystander, andi], now_ms=300.0))
 
         # 3 more frames with both present (andi at 4/5)
         for i in range(3):
             self.assertIsNone(
-                tracker.update_many([bystander, andi], now_ms=350.0 + i * 30.0)
+                tracker.update([bystander, andi], now_ms=350.0 + i * 30.0)
             )
 
         # Frame 9: andi reaches 5/5 -> publishes andi, never unknown
-        payload = tracker.update_many([bystander, andi], now_ms=500.0)
+        payload = tracker.update([bystander, andi], now_ms=500.0)
         self.assertEqual(
             payload,
             {"face_valid": True, "user": "andi", "score": 0.61},
@@ -141,10 +141,10 @@ class TestConfirmationTracker(unittest.TestCase):
         )
 
         for i in range(4):
-            self.assertIsNone(tracker.update_many([andi, budi], now_ms=1000.0 + i * 30.0))
+            self.assertIsNone(tracker.update([andi, budi], now_ms=1000.0 + i * 30.0))
 
         # Both reach 5/5 together -> highest score (budi) wins
-        payload = tracker.update_many([andi, budi], now_ms=1200.0)
+        payload = tracker.update([andi, budi], now_ms=1200.0)
         self.assertEqual(
             payload,
             {"face_valid": True, "user": "budi", "score": 0.72},
@@ -160,9 +160,9 @@ class TestConfirmationTracker(unittest.TestCase):
         )
 
         for i in range(4):
-            self.assertIsNone(tracker.update_many([u1, u2], now_ms=1000.0 + i * 30.0))
+            self.assertIsNone(tracker.update([u1, u2], now_ms=1000.0 + i * 30.0))
 
-        payload = tracker.update_many([u1, u2], now_ms=1200.0)
+        payload = tracker.update([u1, u2], now_ms=1200.0)
         self.assertEqual(
             payload,
             {"face_valid": False, "user": "unknown", "score": 0.29},
@@ -174,10 +174,10 @@ class TestConfirmationTracker(unittest.TestCase):
         budi = RecognitionResult(face_valid=True, user="budi", score=0.65)
 
         for _ in range(3):
-            tracker.update_many([andi, budi], now_ms=1000.0)
+            tracker.update([andi, budi], now_ms=1000.0)
         self.assertEqual(tracker.label_counts, {"andi": 3, "budi": 3})
 
-        self.assertIsNone(tracker.update_many([], now_ms=1100.0))
+        self.assertIsNone(tracker.update([], now_ms=1100.0))
         self.assertEqual(tracker.label_counts, {})
         self.assertIsNone(tracker.current_label)
         self.assertEqual(tracker.consecutive_count, 0)
@@ -232,8 +232,7 @@ class TestFaceSelectionAndModels(unittest.TestCase):
             cosine_threshold=config.SFACE_COSINE_THRESHOLD,
         )
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
-        self.assertEqual(recognizer.recognize_all_faces(blank), [])
-        self.assertIsNone(recognizer.recognize_frame(blank))
+        self.assertEqual(recognizer.recognize_faces(blank), [])
 
 
 if __name__ == "__main__":

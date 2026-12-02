@@ -215,7 +215,7 @@ class FaceRecognizer:
             landmarks=landmarks,
         )
 
-    def recognize_all_faces(self, frame: np.ndarray) -> List[RecognitionResult]:
+    def recognize_faces(self, frame: np.ndarray) -> List[RecognitionResult]:
         """Deteksi dan kenali seluruh wajah pada satu frame (diurutkan terbesar dulu)."""
         faces = self.detect_faces(frame)
         if faces is None or len(faces) == 0:
@@ -224,8 +224,3 @@ class FaceRecognizer:
         areas = faces[:, 2] * faces[:, 3]
         sorted_indices = np.argsort(-areas)
         return [self._build_result(frame, faces[int(idx)]) for idx in sorted_indices]
-
-    def recognize_frame(self, frame: np.ndarray) -> Optional[RecognitionResult]:
-        """Deteksi dan kenali wajah utama (terbesar) pada satu frame kamera."""
-        results = self.recognize_all_faces(frame)
-        return results[0] if results else None

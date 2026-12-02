@@ -77,7 +77,7 @@ class ConfirmationTracker:
         self.current_label = best_label
         self.consecutive_count = self.label_counts[best_label]
 
-    def update_many(
+    def update(
         self,
         results: Sequence[RecognitionResult],
         now_ms: Optional[float] = None,
@@ -135,13 +135,3 @@ class ConfirmationTracker:
             "user": str(chosen.user),
             "score": round(float(chosen.score), 4),
         }
-
-    def update(
-        self,
-        result: Optional[RecognitionResult],
-        now_ms: Optional[float] = None,
-    ) -> Optional[dict[str, Any]]:
-        """Wrapper 1-wajah untuk kompatibilitas mundur."""
-        if result is None:
-            return self.update_many([], now_ms=now_ms)
-        return self.update_many([result], now_ms=now_ms)
