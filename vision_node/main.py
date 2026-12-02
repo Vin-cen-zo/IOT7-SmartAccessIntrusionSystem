@@ -7,7 +7,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 
 import cv2
 
@@ -56,7 +56,7 @@ def open_video_capture(
 
 def draw_overlay(
     frame,
-    result: Optional[RecognitionResult],
+    results: Sequence[RecognitionResult],
     tracker: ConfirmationTracker,
     mqtt_connected: bool,
     dry_run: bool,
@@ -89,15 +89,15 @@ def draw_overlay(
     )
     cv2.putText(
         frame,
-        f"SRC: {source_label} | FPS: {fps:.1f}",
-        (180, 23),
+        f"SRC: {source_label} | Faces: {len(results)} | FPS: {fps:.1f}",
+        (170, 23),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
+        0.52,
         (220, 220, 220),
         1,
     )
 
-    if result is not None:
+    for result in results:
         x, y, bw, bh = result.bbox
         color = (0, 210, 0) if result.face_valid else (0, 0, 230)
         cv2.rectangle(frame, (x, y), (x + bw, y + bh), color, 2)
@@ -106,14 +106,15 @@ def draw_overlay(
             for lx, ly in result.landmarks:
                 cv2.circle(frame, (lx, ly), 2, (255, 220, 0), -1)
 
-        label = f"{result.user} ({result.score:.2f})"
+        streak = tracker.label_counts.get(result.user, 0)
+        label = f"{result.user} ({result.score:.2f}) [{streak}/{tracker.confirm_frames}]"
         text_y = max(52, y - 10)
         cv2.putText(
             frame,
             label,
             (x, text_y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.7,
+            0.62,
             color,
             2,
         )
@@ -125,8 +126,8 @@ def draw_overlay(
         status_str = f"Cooldown: {rem_ms / 1000.0:.1f}s | [R] Reload Dataset | [Q] Quit"
     else:
         status_str = (
-            f"Confirm: {tracker.consecutive_count}/{tracker.confirm_frames} "
-            f"({tracker.current_label or '-'}) | [R] Reload | [Q] Quit"
+            f"Primary: {tracker.current_label or '-'} "
+            f"({tracker.consecutive_count}/{tracker.confirm_frames}) | [R] Reload | [Q] Quit"
         )
     cv2.putText(
         frame,
@@ -290,8 +291,8 @@ def main() -> int:
                 fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
             prev_time = now
 
-            result = recognizer.recognize_frame(frame)
-            payload = tracker.update(result, now_ms=now * 1000.0)
+            results = recognizer.recognize_all_faces(frame)
+            payload = tracker.update_many(results, now_ms=now * 1000.0)
 
             if payload is not None:
                 if args.dry_run:
@@ -302,7 +303,7 @@ def main() -> int:
             if not args.no_gui:
                 draw_overlay(
                     frame=frame,
-                    result=result,
+                    results=results,
                     tracker=tracker,
                     mqtt_connected=mqtt_client.is_connected if mqtt_client else False,
                     dry_run=args.dry_run,

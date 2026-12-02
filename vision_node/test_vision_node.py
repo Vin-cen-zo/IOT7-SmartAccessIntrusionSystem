@@ -102,6 +102,86 @@ class TestConfirmationTracker(unittest.TestCase):
             {"face_valid": True, "user": "budi", "score": 0.51},
         )
 
+    def test_multiface_valid_user_not_blocked_by_unknown_bystander(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        andi = RecognitionResult(
+            face_valid=True, user="andi", score=0.61, bbox=(10, 10, 100, 100)
+        )
+        bystander = RecognitionResult(
+            face_valid=False, user="unknown", score=0.22, bbox=(200, 20, 140, 140)
+        )
+
+        # Bystander appears alone for 4 frames first
+        for i in range(4):
+            self.assertIsNone(tracker.update_many([bystander], now_ms=100.0 + i * 30.0))
+
+        # Frame 5: authorized user enters alongside bystander -> bystander must NOT publish unknown
+        self.assertIsNone(tracker.update_many([bystander, andi], now_ms=300.0))
+
+        # 3 more frames with both present (andi at 4/5)
+        for i in range(3):
+            self.assertIsNone(
+                tracker.update_many([bystander, andi], now_ms=350.0 + i * 30.0)
+            )
+
+        # Frame 9: andi reaches 5/5 -> publishes andi, never unknown
+        payload = tracker.update_many([bystander, andi], now_ms=500.0)
+        self.assertEqual(
+            payload,
+            {"face_valid": True, "user": "andi", "score": 0.61},
+        )
+
+    def test_multiface_two_valid_users_picks_highest_score(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        andi = RecognitionResult(
+            face_valid=True, user="andi", score=0.58, bbox=(10, 10, 100, 100)
+        )
+        budi = RecognitionResult(
+            face_valid=True, user="budi", score=0.72, bbox=(150, 10, 90, 90)
+        )
+
+        for i in range(4):
+            self.assertIsNone(tracker.update_many([andi, budi], now_ms=1000.0 + i * 30.0))
+
+        # Both reach 5/5 together -> highest score (budi) wins
+        payload = tracker.update_many([andi, budi], now_ms=1200.0)
+        self.assertEqual(
+            payload,
+            {"face_valid": True, "user": "budi", "score": 0.72},
+        )
+
+    def test_multiface_all_unknown_publishes_unknown(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        u1 = RecognitionResult(
+            face_valid=False, user="unknown", score=0.18, bbox=(10, 10, 80, 80)
+        )
+        u2 = RecognitionResult(
+            face_valid=False, user="unknown", score=0.29, bbox=(120, 10, 90, 90)
+        )
+
+        for i in range(4):
+            self.assertIsNone(tracker.update_many([u1, u2], now_ms=1000.0 + i * 30.0))
+
+        payload = tracker.update_many([u1, u2], now_ms=1200.0)
+        self.assertEqual(
+            payload,
+            {"face_valid": False, "user": "unknown", "score": 0.29},
+        )
+
+    def test_multiface_empty_resets_all_streaks(self) -> None:
+        tracker = ConfirmationTracker(confirm_frames=5, cooldown_ms=3000)
+        andi = RecognitionResult(face_valid=True, user="andi", score=0.6)
+        budi = RecognitionResult(face_valid=True, user="budi", score=0.65)
+
+        for _ in range(3):
+            tracker.update_many([andi, budi], now_ms=1000.0)
+        self.assertEqual(tracker.label_counts, {"andi": 3, "budi": 3})
+
+        self.assertIsNone(tracker.update_many([], now_ms=1100.0))
+        self.assertEqual(tracker.label_counts, {})
+        self.assertIsNone(tracker.current_label)
+        self.assertEqual(tracker.consecutive_count, 0)
+
 
 class TestMqttContract(unittest.TestCase):
     def test_publish_uses_qos0_and_retain_false(self) -> None:
@@ -152,6 +232,7 @@ class TestFaceSelectionAndModels(unittest.TestCase):
             cosine_threshold=config.SFACE_COSINE_THRESHOLD,
         )
         blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        self.assertEqual(recognizer.recognize_all_faces(blank), [])
         self.assertIsNone(recognizer.recognize_frame(blank))
 
 

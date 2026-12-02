@@ -10,8 +10,8 @@ Modul deteksi & pengenalan wajah berbasis **OpenCV YuNet + SFace** yang mem-publ
 | :--- | :--- |
 | `main.py` | Entry point utama: menangkap video (Webcam / ESP32-CAM), menjalankan YuNet+SFace, konfirmasi 5 frame + cooldown 3000 ms, dan publish MQTT |
 | `config.py` | Konstanta kalibrasi lokal (`SFACE_COSINE_THRESHOLD`, `VIDEO_SOURCE`, broker MQTT) dengan dukungan override dari `.env` |
-| `recognizer.py` | Wrapper OpenCV `FaceDetectorYN` (YuNet) + `FaceRecognizerSF` (SFace) dan pemuatan embedding `dataset/<username>/*.jpg` |
-| `confirmation.py` | State tracker konfirmasi `5` frame berturut-turut & anti-flood cooldown `3000 ms` |
+| `recognizer.py` | Wrapper OpenCV `FaceDetectorYN` (YuNet) + `FaceRecognizerSF` (SFace) multi-wajah dan pemuatan embedding `dataset/<username>/*.jpg` |
+| `confirmation.py` | State tracker multi-wajah untuk konfirmasi `5` frame berturut-turut & anti-flood cooldown `3000 ms` (memprioritaskan wajah terdaftar di atas `unknown`) |
 | `mqtt_client.py` | Klien `paho-mqtt` v2 (`CallbackAPIVersion.VERSION2`) non-blocking dengan `QoS 0` dan `retain=False` |
 | `download_models.py` | Skrip pengunduh model ONNX resmi OpenCV Zoo ke `vision_node/models/` |
 | `enroll.py` | Utilitas perekaman 3–5 foto wajah user ke `vision_node/dataset/<username>/` |

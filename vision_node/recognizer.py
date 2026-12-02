@@ -198,13 +198,7 @@ class FaceRecognizer:
             return True, best_user, clamped_score
         return False, "unknown", clamped_score
 
-    def recognize_frame(self, frame: np.ndarray) -> Optional[RecognitionResult]:
-        """Deteksi dan kenali wajah utama (terbesar) pada satu frame kamera."""
-        faces = self.detect_faces(frame)
-        face = select_largest_face(faces)
-        if face is None:
-            return None
-
+    def _build_result(self, frame: np.ndarray, face: np.ndarray) -> RecognitionResult:
         feature = self.extract_feature(frame, face)
         face_valid, user, score = self.match_feature(feature)
 
@@ -220,3 +214,18 @@ class FaceRecognizer:
             bbox=(x, y, w, h),
             landmarks=landmarks,
         )
+
+    def recognize_all_faces(self, frame: np.ndarray) -> List[RecognitionResult]:
+        """Deteksi dan kenali seluruh wajah pada satu frame (diurutkan terbesar dulu)."""
+        faces = self.detect_faces(frame)
+        if faces is None or len(faces) == 0:
+            return []
+
+        areas = faces[:, 2] * faces[:, 3]
+        sorted_indices = np.argsort(-areas)
+        return [self._build_result(frame, faces[int(idx)]) for idx in sorted_indices]
+
+    def recognize_frame(self, frame: np.ndarray) -> Optional[RecognitionResult]:
+        """Deteksi dan kenali wajah utama (terbesar) pada satu frame kamera."""
+        results = self.recognize_all_faces(frame)
+        return results[0] if results else None
