@@ -8,6 +8,7 @@ Modul deteksi & pengenalan wajah berbasis **OpenCV YuNet + SFace** yang mem-publ
 
 | File | Fungsi |
 | :--- | :--- |
+| `vision.ps1` / `vision.bat` | CLI launcher shell yang otomatis memuat (atau membuat) `.venv` lalu menjalankan menu atau subcommand |
 | `launcher.py` | Menu interaktif terpadu untuk menjalankan Vision Node, enroll dataset, unduh model, tes, dan edit `.env` |
 | `main.py` | Entry point utama: menangkap video (Webcam / ESP32-CAM), menjalankan YuNet+SFace, konfirmasi 5 frame + cooldown 3000 ms, dan publish MQTT |
 | `config.py` | Konstanta kalibrasi lokal (`SFACE_COSINE_THRESHOLD`, `VIDEO_SOURCE`, broker MQTT) dengan dukungan override dari `.env` |
@@ -71,11 +72,17 @@ copy .env.example .env
 
 ## 4. Menjalankan Vision Node
 
-### Cara Tercepat: Menu Launcher Terpadu
+### Cara Tercepat: CLI Launcher (Auto-Load `.venv`)
+Tidak perlu aktivasi `.venv` manual — cukup jalankan dari PowerShell atau CMD (bisa langsung dari root repo maupun dari folder `vision_node/`):
 ```powershell
-python launcher.py
+.\vision_node\vision.ps1                       # Buka menu interaktif
+.\vision_node\vision.ps1 run                   # Jalankan Vision Node (MQTT Live)
+.\vision_node\vision.ps1 dry-run               # Uji lokal tanpa broker MQTT
+.\vision_node\vision.ps1 enroll --user andi    # Rekam dataset wajah user
+.\vision_node\vision.ps1 download              # Unduh model ONNX
+.\vision_node\vision.ps1 test                  # Jalankan unit & smoke test
 ```
-Launcher otomatis memakai `.venv` lokal, menampilkan status model & dataset, serta menyediakan menu untuk menjalankan Vision Node (MQTT / Dry-Run / Headless), enroll wajah, unduh model, unit test, dan konfigurasi `.env`.
+*(Di CMD / double-click Windows, gunakan `vision_node\vision.bat` dengan subcommand yang sama. Jika `.venv` belum ada, skrip otomatis membuatnya.)*
 
 ### Mode Normal (Webcam Laptop → Mosquitto)
 ```powershell

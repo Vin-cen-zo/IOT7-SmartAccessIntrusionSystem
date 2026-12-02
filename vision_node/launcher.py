@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 import config
-from recognizer import IMAGE_EXTENSIONS, is_valid_username
 
 BASE_DIR = config.BASE_DIR
+USERNAME_PATTERN = re.compile(r"^[a-z0-9_-]+$")
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
+
+
+def is_valid_username(name: str) -> bool:
+    return bool(USERNAME_PATTERN.match(name)) and name not in {"unknown", "none"}
 
 
 def resolve_python_executable(base_dir: Path = BASE_DIR) -> str:
