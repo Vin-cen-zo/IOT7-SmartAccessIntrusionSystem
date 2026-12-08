@@ -24,24 +24,23 @@ Pemisahan fisik antara **Unit Pintu** (lapangan) dan **Security Hub** (ruang adm
 | (Hotspot HP Pribadi 2.4 GHz + Internet Aktif)                     |
 +-------------+------------------------------------+----------------+
               | MQTT:                              | HTTPS (Async, Event-Only):
-              | - TX: security/vision/result       | - Upload annotated JPEG -> ImageKit Cloud
-              | - TX: security/vision/image (opt)  | - Auto-cleanup expired images (retention)
-              | - RX: security/door/alert          v
-              v                            +------------------------+
-+----------------------------------+       | ImageKit Cloud CDN     |
-| ESP32S #1: Door & Perimeter Unit |       | (/smart-access/events) |
-| (RFID RC522, Servo SG90, MC-38,  |       +-----------+------------+
-|  SW-420, 3 LED)                  |                   | Image URL -> Blynk V5
-+----------------+-----------------+                   | (via Hub MQTT / Blynk REST API)
-                 ^                                     v
-                 | MQTT Dua Arah (Mosquitto Port 1883) |
-                 | - #1 -> #2: status, alert, heartbeat|
-                 | - #2 -> #1: command (ARM/DISARM/    |
-                 |             RESET_ALARM)            |
-                 v                                     |
-+--------------------------------------------------+   |
-| ESP32S #2: Security Hub & Blynk                  |<--+
-| (OLED SSD1306, Buzzer 3-pin, LED, Blynk V0-V5)   |
+              | - TX: security/vision/result       | 1) Upload annotated JPEG -> ImageKit Cloud
+              | - RX: security/door/alert          | 2) Auto-cleanup expired images (retention)
+              v                                    | 3) Update Image URL -> Blynk Cloud (V5)
++----------------------------------+               v
+| ESP32S #1: Door & Perimeter Unit |         +------------------------+
+| (RFID RC522, Servo SG90, MC-38,  |         | ImageKit Cloud CDN     |
+|  SW-420, 3 LED)                  |         | (/smart-access/events) |
++----------------+-----------------+         +-----------+------------+
+                 ^                                       | URL via Blynk REST API
+                 | MQTT Dua Arah (Mosquitto Port 1883)   | (langsung dari vision_node)
+                 | - #1 -> #2: status, alert, heartbeat  v
+                 | - #2 -> #1: command (ARM/DISARM/     +------------------------+
+                 |             RESET_ALARM)             | Blynk Cloud            |
+                 v                                      | (V0-V4 Hub, V5 Image,  |
++--------------------------------------------------+    |  Event security_alert) |
+| ESP32S #2: Security Hub & Blynk                  +--->+------------------------+
+| (OLED SSD1306, Buzzer 3-pin, LED, Blynk V0-V4)   |
 +--------------------------------------------------+
 ```
 
@@ -57,9 +56,9 @@ Pemisahan fisik antara **Unit Pintu** (lapangan) dan **Security Hub** (ruang adm
   3. Jalankan Mosquitto dengan file config tersebut (`mosquitto -c <path>\mosquitto.conf -v`) dan periksa IPv4 Laptop via `ipconfig` untuk diisikan ke `include/secrets.h` serta konfigurasi `vision_node/`.
 
 ### Peran Tiap Device
-1. **Laptop (`vision_node/` + Mosquitto Broker)**: Menjalankan Mosquitto Broker lokal (`1883`) dan pipeline Python Face Recognition multi-wajah & multi-kamera (OpenCV YuNet + SFace) melalui abstraksi `ImageSource` (Webcam Laptop, ESP32-CAM MJPEG stream, ESP32-CAM HTTP JPEG snapshot, HTTP Push server, maupun file/folder uji lokal). Mem-publish hasil pengenalan wajah per `(source, user)` ke `security/vision/result`, memantau `security/door/alert`, serta mengunggah snapshot beranotasi berbasis event (`first_seen`, `movement`, `alert`) secara asinkron ke **ImageKit Cloud** (lengkap dengan pembersihan otomatis gambar lama) untuk ditampilkan pada dashboard **Blynk Cloud (`V5`)**.
+1. **Laptop (`vision_node/` + Mosquitto Broker)**: Menjalankan Mosquitto Broker lokal (`1883`) dan pipeline Python Face Recognition multi-wajah & multi-kamera (OpenCV YuNet + SFace) melalui abstraksi `ImageSource` (Webcam Laptop, ESP32-CAM MJPEG stream, ESP32-CAM HTTP JPEG snapshot, HTTP Push server, maupun file/folder uji lokal). Mem-publish hasil pengenalan wajah per `(source, user)` ke `security/vision/result`, memantau `security/door/alert`, mengunggah snapshot beranotasi berbasis event (`first_seen`, `movement`, `alert`) secara asinkron ke **ImageKit Cloud** (lengkap dengan pembersihan otomatis gambar lama), dan memperbarui URL gambar terbaru ke **Blynk Cloud (`V5`)** langsung melalui **Blynk HTTPS REST API**.
 2. **ESP32S #1 (`src/esp32_door/`) — Door & Perimeter Unit**: Mengevaluasi MFA *Strict 1-to-1* (wajah + kartu RFID RC522), mengontrol Servo SG90, memantau Reed Switch MC-38 dan sensor getaran SW-420 lewat GPIO interrupt + FreeRTOS Binary Semaphore, mengendalikan 3 LED indikator pintu, dan mengirim heartbeat tiap `2 detik`.
-3. **ESP32S #2 (`src/esp32_hub/`) — Security Hub & Blynk**: Memantau status, alert, dan heartbeat ESP32S #1 menggunakan `HeartbeatWatchdogTimer` (`7 detik`), menampilkan state di OLED 0.96" I2C SSD1306, membunyikan Modul Buzzer Aktif 3-pin + LED Darurat + LED Status Hijau dengan pola berbeda, dan mengelola kontrol, notifikasi, serta pratinjau snapshot event (`V0`–`V5`) di Blynk Cloud secara *non-blocking* (`Blynk.config()`).
+3. **ESP32S #2 (`src/esp32_hub/`) — Security Hub & Blynk**: Memantau status, alert, dan heartbeat ESP32S #1 menggunakan `HeartbeatWatchdogTimer` (`7 detik`), menampilkan state di OLED 0.96" I2C SSD1306, membunyikan Modul Buzzer Aktif 3-pin + LED Darurat + LED Status Hijau dengan pola berbeda, dan mengelola kontrol serta notifikasi (`V0`–`V4` & event `security_alert`) di Blynk Cloud secara *non-blocking* (`Blynk.config()`).
 
 ---
 
@@ -272,11 +271,12 @@ Template `include/secrets.example.h` (di-commit ke repo; tiap anggota menyalin m
 | **`V5`** | Integer (`1`) + Property `urls` | Image Gallery Widget | **Latest Event Snapshot (ImageKit)** — menampilkan foto kamera beranotasi terbaru dari URL publik ImageKit (`https://ik.imagekit.io/...`) |
 
 - **Event Push Notification**: Buat **1 Event Code** bernama **`security_alert`** di Blynk Console dan panggil `Blynk.logEvent("security_alert", msg)` dengan *cooldown* **`15 detik` per tipe alert** agar kuota *Events* Blynk Free Tier tidak cepat habis.
-- **Integrasi ImageKit ↔ Blynk (`V5` Image Gallery)**:
+- **Integrasi ImageKit ↔ Blynk (`V5` Image Gallery — Jalur Final: Langsung dari `vision_node/` via Blynk HTTPS REST API)**:
   - Setiap kali `vision_node/imagekit_uploader.py` selesai mengunggah snapshot event beranotasi (`first_seen`, `movement`, atau `alert` dari `security/door/alert`), ImageKit mengembalikan URL publik CDN (`UploadResult.url`).
-  - URL gambar terbaru tersebut diteruskan ke widget **Image Gallery** pada Virtual Pin **`V5`** di Blynk Cloud melalui salah satu dari dua jalur integrasi yang saling kompatibel:
-    1. **Jalur Langsung (Blynk HTTPS REST API dari `vision_node/`)**: memanggil `GET https://blynk.cloud/external/api/update/property?token=<BLYNK_AUTH_TOKEN>&pin=v5&urls=<imagekit_url>` dilanjutkan `GET https://blynk.cloud/external/api/update?token=<BLYNK_AUTH_TOKEN>&v5=1` di dalam callback `on_result` uploader — menjaga penggunaan RAM ESP32 #2 tetap ringan.
-    2. **Jalur Terpusat via ESP32 #2 Hub**: `vision_node/` meneruskan URL ImageKit via MQTT ke ESP32 #2, lalu `TaskBlynk` memanggil `Blynk.setProperty(V5, "urls", imageUrl); Blynk.virtualWrite(V5, 1);`.
+  - URL gambar terbaru tersebut diteruskan **langsung dari `vision_node/` ke Blynk Cloud** di dalam callback `on_result` uploader menggunakan **Blynk HTTPS REST API** (dengan `BLYNK_AUTH_TOKEN` di `vision_node/.env` yang di-`.gitignore`):
+    1. `GET https://blynk.cloud/external/api/update/property?token=<BLYNK_AUTH_TOKEN>&pin=v5&urls=<imagekit_url>`
+    2. `GET https://blynk.cloud/external/api/update?token=<BLYNK_AUTH_TOKEN>&v5=1`
+  - **Alasan arsitektur terkunci**: jalur langsung menjaga kontrak tetap 5 topik MQTT, mencegah beban RAM/buffer `PubSubClient` di ESP32 #2 untuk URL panjang, dan memastikan bukti foto tetap masuk ke Blynk meskipun ESP32 #2 sedang *reboot* atau *reconnect*. Firmware `esp32_hub` **tidak** memproses `V5` (hanya menyediakan Datastream & Widget `V5` pada Template Blynk Cloud).
   - Karena pembersihan retensi ImageKit (`IMAGEKIT_RETENTION_HOURS`, default `24 jam`) menghapus gambar lama secara berkala, widget `V5` selalu diarahkan ke URL snapshot event terbaru yang masih aktif di CDN.
 - **Aturan Koneksi & `BLYNK_CONNECTED()`**: Gunakan `WiFi.begin()` + `Blynk.config(BLYNK_AUTH_TOKEN)` + `Blynk.connect()` secara *non-blocking* (bukan `Blynk.begin()` yang memblokir boot saat internet lambat). Pada `BLYNK_CONNECTED()`, **DILARANG memanggil `Blynk.syncVirtual(V0)` atau `Blynk.syncVirtual(V1)`** — wajib lakukan `Blynk.virtualWrite()` mengirim state pintu aktual ke cloud agar nilai tombol lama di server tidak menimpa kondisi fisik pintu.
 
@@ -387,8 +387,8 @@ SmartAccessIntrusionSystem/
 │   ├── esp32_door/            # Milik Anggota 2 (main.cpp + modul firmware ESP32 #1)
 │   └── esp32_hub/             # Milik Anggota 3 (main.cpp + modul firmware ESP32 #2)
 ├── vision_node/               # Milik Anggota 1 (vision.ps1/.bat, launcher.py, main.py, image_source.py, recognizer.py, confirmation.py, mqtt_client.py, imagekit_uploader.py, config.py, enroll.py, download_models.py, test_vision_node.py, .env.example, models/, dataset/<user>/)
-├── hardware/                  # Milik Anggota 4 (skematik rangkaian, file CAD/STL maket 3D print, foto fisik)
-├── tests/                     # Milik Anggota 4 (mqtt_simulator.py, latency_logger.py, hasil uji CSV)
+├── hardware/                  # Milik Anggota 4 & CAD (cad/*.stl, cad/previews/, skematik rangkaian, foto fisik)
+├── tests/                     # Milik Anggota 4 (mqtt_contract.py, mqtt_simulator.py, latency_logger.py, test_simulator_and_logger.py, requirements.txt, hasil uji CSV)
 └── docs/
     └── architecture.md        # Single Source of Truth arsitektur & kontrak sistem
 ```
@@ -423,15 +423,15 @@ lib_deps =
 ### Panduan Pembagian Tugas & Uji Mandiri Paralel (Zero Conflict)
 | Anggota | Kepemilikan Eksklusif | Ruang Lingkup & Tugas Utama | Cara Uji Mandiri Sebelum Modul/Sensor Lain Siap |
 | :--- | :--- | :--- | :--- |
-| **Anggota 1** | `vision_node/` | Setup Mosquitto Windows (`0.0.0.0:1883` + Firewall), Python 3.12 `.venv` via `vision.ps1`/`vision.bat`, YuNet+SFace multi-wajah, abstraksi `ImageSource` & multi-kamera (`IMAGE_SOURCES`), konfirmasi 5 frame + cooldown `3000 ms` per `(source, user)`, serta upload snapshot event beranotasi + auto-cleanup retensi di ImageKit (terhubung ke Blynk `V5`). | **100% bisa uji langsung:** jalankan `.\vision_node\vision.ps1 test` (unit/mock test penuh), `.\vision_node\vision.ps1 dry-run` dengan Webcam/file lokal, verifikasi JSON payload ke `security/vision/result` lewat `mosquitto_sub`, dan ukur akurasi AC #1 (min. 10 uji terdaftar + 10 tidak terdaftar, jarak 30–60 cm). |
+| **Anggota 1** | `vision_node/` | Setup Mosquitto Windows (`0.0.0.0:1883` + Firewall), Python 3.12 `.venv` via `vision.ps1`/`vision.bat`, YuNet+SFace multi-wajah, abstraksi `ImageSource` & multi-kamera (`IMAGE_SOURCES`), konfirmasi 5 frame + cooldown `3000 ms` per `(source, user)`, serta upload snapshot event beranotasi + auto-cleanup retensi di ImageKit dan update Blynk `V5` langsung via Blynk HTTPS REST API. | **100% bisa uji langsung:** jalankan `.\vision_node\vision.ps1 test` (unit/mock test penuh), `.\vision_node\vision.ps1 dry-run` dengan Webcam/file lokal, verifikasi JSON payload ke `security/vision/result` lewat `mosquitto_sub`, dan ukur akurasi AC #1 (min. 10 uji terdaftar + 10 tidak terdaftar, jarak 30–60 cm). |
 | **Anggota 2** | `src/esp32_door/` | Firmware FreeRTOS 5 task + 3 timer, Strict 1-to-1 MFA, ISR Reed + SW-420 (`IntrusionSem`), edge case `door_open` & `DISARM` saat `UNLOCKED`, kontrol Servo SG90 (+5V eksternal) & 3 LED, wiring breadboard ESP32 #1. | **Bisa langsung jalan di ESP32 #1:** pasang 3 LED untuk feedback visual; untuk uji independen sebelum sensor/modul lain terpasang, simulasikan interrupt dengan kabel jumper `GPIO 26`/`34` ke `GND`/`3V3` serta terima trigger dummy dari `mosquitto_pub` (`security/vision/result`) atau input Serial `MOCK_UID:<HEX>`. |
-| **Anggota 3** | `src/esp32_hub/` | Buat Template, Datastream `V0`–`V5` (termasuk Image Gallery `V5` untuk snapshot ImageKit), & Event `security_alert` di Blynk Cloud; firmware FreeRTOS 4 task + `HeartbeatWatchdogTimer` (`7000 ms`), logika anti-false-sabotage (`NET_LOST` vs `SABOTAGE!`), OLED 4 baris, pola buzzer & LED, wiring breadboard ESP32 #2. | **Bisa langsung jalan di ESP32 #2:** pasang LED Darurat & LED Status Hijau + hubungkan Blynk Cloud; gunakan skrip dummy MQTT dari Anggota 4 untuk mengirim `door/status`, `door/alert`, & menghentikan `door/heartbeat` selama 7 detik sambil mengecek Serial Monitor, pola LED, & notifikasi Blynk. |
+| **Anggota 3** | `src/esp32_hub/` | Buat Template, Datastream `V0`–`V5` (widget Image Gallery `V5` diisi langsung oleh `vision_node/` via Blynk REST API), & Event `security_alert` di Blynk Cloud; firmware FreeRTOS 4 task (`V0`–`V4` & `security_alert`) + `HeartbeatWatchdogTimer` (`7000 ms`), logika anti-false-sabotage (`NET_LOST` vs `SABOTAGE!`), OLED 4 baris, pola buzzer & LED, wiring breadboard ESP32 #2. | **Bisa langsung jalan di ESP32 #2:** pasang LED Darurat & LED Status Hijau + hubungkan Blynk Cloud; gunakan skrip dummy MQTT dari Anggota 4 untuk mengirim `door/status`, `door/alert`, & menghentikan `door/heartbeat` selama 7 detik sambil mengecek Serial Monitor, pola LED, & notifikasi Blynk. |
 | **Anggota 4** | `hardware/`, `tests/`, `docs/`, `README.md` | Buat **skrip Python MQTT simulator & latency logger** di `tests/` (untuk uji mandiri Anggota 2 & 3), gambar skematik rangkaian, desain CAD (*3D modeling*), cetak 3D maket pintu & enclosure Hub, kalibrasi mekanik palang & SW-420, serta dokumentasi sistem & pengujian. | **100% bisa jalan sejak awal:** bangun simulator MQTT (`paho-mqtt` v2) & pengukur selisih timestamp AC #2–#6, susun skematik dari pinout Seksi 5C, dan mulai pemodelan 3D maket pintu. |
 
 ### Alur Integrasi Bertahap
 1. **Tahap 1 — Setup & Uji Mandiri**: Setiap anggota menyiapkan environment masing-masing (`secrets.h`, Mosquitto, Blynk Cloud, `tests/mqtt_simulator.py`) dan lulus uji independen di folder kerjanya.
 2. **Tahap 2 — Integrasi Vision + Door Unit**: Hubungkan `vision_node/` (Anggota 1) dengan `esp32_door` (Anggota 2) untuk memverifikasi alur MFA Strict 1-to-1, Lockout 30 detik, dan Auto-Lock 10 detik.
-3. **Tahap 3 — Integrasi Door Unit + Security Hub & Blynk**: Hubungkan `esp32_door` (Anggota 2) dengan `esp32_hub` (Anggota 3) untuk memverifikasi deteksi intrusi (`< 2 detik`), watchdog sabotase (`7 detik`), serta sinkronisasi kontrol & notifikasi Blynk (`V0`–`V4`).
+3. **Tahap 3 — Integrasi Door Unit + Security Hub & Blynk**: Hubungkan `esp32_door` (Anggota 2) dengan `esp32_hub` (Anggota 3) untuk memverifikasi deteksi intrusi (`< 2 detik`), watchdog sabotase (`7 detik`), sinkronisasi kontrol & notifikasi Blynk (`V0`–`V4` + `security_alert`), serta uji update snapshot `V5` langsung dari `vision_node/` via Blynk HTTPS REST API.
 4. **Tahap 4 — Perakitan Maket 3D Print, Kalibrasi, & Verifikasi Akhir**: Pasang seluruh rangkaian ke maket 3D print (Anggota 4), lakukan kalibrasi 4 konstanta pada `include/config.h` & `vision_node/config.py`, lalu catat hasil uji 6 Acceptance Criteria.
 
 ---
