@@ -5,11 +5,15 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "freertos/timers.h"
 
 #include "mqtt_contract.h"
 #include "config.h"
 #include "door_state.h"
 #include "mqtt_node.h"
+#include "door_control.h"
+#include "access_input.h"
+#include "perimeter.h"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -17,10 +21,13 @@
 #include "secrets.example.h"
 #endif
 
-SemaphoreHandle_t xStateMutex   = NULL;
-QueueHandle_t     xMqttOutQueue = NULL;
-QueueHandle_t     xDoorCmdQueue = NULL;
-SemaphoreHandle_t xIntrusionSem = NULL;
+SemaphoreHandle_t xStateMutex      = NULL;
+QueueHandle_t     xMqttOutQueue    = NULL;
+QueueHandle_t     xDoorCmdQueue    = NULL;
+SemaphoreHandle_t xIntrusionSem    = NULL;
+TimerHandle_t     xFaceWindowTimer = NULL;
+TimerHandle_t     xAutoLockTimer   = NULL;
+TimerHandle_t     xLockoutTimer    = NULL;
 SystemContext     gCtx;
 
 const char* doorStateToString(DoorState state) {
@@ -50,6 +57,25 @@ bool enqueueMqttMessage(const char* topic, const char* payload, bool retain) {
     return (xQueueSend(xMqttOutQueue, &msg, pdMS_TO_TICKS(20)) == pdPASS);
 }
 
+bool enqueueDoorCommand(DoorCommand cmd) {
+    if (xDoorCmdQueue == NULL) {
+        return false;
+    }
+    return (xQueueSend(xDoorCmdQueue, &cmd, pdMS_TO_TICKS(20)) == pdPASS);
+}
+
+bool isPerimeterGraceActive() {
+    bool active = false;
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (gCtx.inGracePeriod && (int32_t)(millis() - gCtx.graceUntilMs) >= 0) {
+            gCtx.inGracePeriod = false;
+        }
+        active = gCtx.inGracePeriod;
+        xSemaphoreGive(xStateMutex);
+    }
+    return active;
+}
+
 bool publishDoorStatus() {
     DoorState st = DoorState::ARMED;
     char userBuf[32] = "none";
@@ -75,6 +101,20 @@ bool publishDoorStatus() {
     return enqueueMqttMessage(TOPIC_DOOR_STATUS, payloadBuf, true);
 }
 
+bool publishDoorAlert(const char* type, const char* detail) {
+    if (type == nullptr || detail == nullptr) {
+        return false;
+    }
+
+    JsonDocument doc;
+    doc["type"] = type;
+    doc["detail"] = detail;
+
+    char payloadBuf[192];
+    serializeJson(doc, payloadBuf, sizeof(payloadBuf));
+    return enqueueMqttMessage(TOPIC_DOOR_ALERT, payloadBuf, false);
+}
+
 void onVisionResultReceived(bool faceValid, const char* user, float score) {
     if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
         return;
@@ -90,23 +130,103 @@ void onVisionResultReceived(bool faceValid, const char* user, float score) {
         gCtx.faceValidActive = true;
         strncpy(gCtx.pendingFaceUser, user ? user : "unknown", sizeof(gCtx.pendingFaceUser) - 1);
         gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
-        Serial.printf("[MFA] Face valid: user=%s (score=%.2f), menunggu RFID...\n",
-                      gCtx.pendingFaceUser, score);
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) {
+            xTimerReset(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        }
+        Serial.printf("[MFA] Face valid: user=%s (score=%.2f), window %lu ms aktif...\n",
+                      user ? user : "unknown", score, (unsigned long)FACE_WINDOW_MS);
     } else {
         gCtx.faceValidActive = false;
         strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
         gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) {
+            xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        }
         Serial.printf("[MFA] UNKNOWN face (score=%.2f)\n", score);
     }
-
-    xSemaphoreGive(xStateMutex);
 }
 
 void onHubCommandReceived(const char* cmd) {
     if (cmd == nullptr || cmd[0] == '\0') {
         return;
     }
-    Serial.printf("[CMD] Diterima perintah Hub: %s\n", cmd);
+
+    if (strcmp(cmd, CMD_DISARM) == 0) {
+        if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return;
+        }
+        gCtx.state = DoorState::DISARMED;
+        gCtx.failCount = 0;
+        gCtx.faceValidActive = false;
+        gCtx.pendingRelock = false;
+        gCtx.inGracePeriod = false;
+        strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
+        gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        strncpy(gCtx.activeUser, "none", sizeof(gCtx.activeUser) - 1);
+        gCtx.activeUser[sizeof(gCtx.activeUser) - 1] = '\0';
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        if (xAutoLockTimer != NULL)   xTimerStop(xAutoLockTimer, pdMS_TO_TICKS(20));
+        if (xLockoutTimer != NULL)    xTimerStop(xLockoutTimer, pdMS_TO_TICKS(20));
+
+        publishDoorStatus();
+        Serial.println("[CMD] DISARM -> DISARMED");
+        return;
+    }
+
+    if (strcmp(cmd, CMD_RESET_ALARM) == 0 || strcmp(cmd, CMD_ARM) == 0) {
+        if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+            return;
+        }
+
+        if (gCtx.state == DoorState::LOCKOUT) {
+            xSemaphoreGive(xStateMutex);
+            Serial.printf("[CMD] %s diabaikan karena sedang LOCKOUT\n", cmd);
+            publishDoorStatus();
+            return;
+        }
+
+        gCtx.faceValidActive = false;
+        strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
+        gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+        strncpy(gCtx.activeUser, "none", sizeof(gCtx.activeUser) - 1);
+        gCtx.activeUser[sizeof(gCtx.activeUser) - 1] = '\0';
+
+        gCtx.doorOpen = (digitalRead(PIN_REED_SWITCH) == REED_OPEN_STATE);
+        gCtx.state = DoorState::ARMED;
+
+        if (gCtx.doorOpen) {
+            gCtx.pendingRelock = true;
+            xSemaphoreGive(xStateMutex);
+
+            if (xFaceWindowTimer != NULL) xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+            if (xAutoLockTimer != NULL)   xTimerStop(xAutoLockTimer, pdMS_TO_TICKS(20));
+
+            publishDoorStatus();
+            Serial.printf("[CMD] %s -> CLOSE_DOOR (menunggu pintu ditutup)\n", cmd);
+            return;
+        }
+
+        gCtx.pendingRelock = false;
+        gCtx.inGracePeriod = true;
+        gCtx.graceUntilMs = millis() + SERVO_GRACE_MS + 350;
+        xSemaphoreGive(xStateMutex);
+
+        if (xFaceWindowTimer != NULL) xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        if (xAutoLockTimer != NULL)   xTimerStop(xAutoLockTimer, pdMS_TO_TICKS(20));
+
+        enqueueDoorCommand(DoorCommand::LOCK);
+        publishDoorStatus();
+        Serial.printf("[CMD] %s -> ARMED\n", cmd);
+        return;
+    }
+
+    Serial.printf("[CMD] Perintah tidak dikenal: %s\n", cmd);
 }
 
 void setup() {
@@ -128,11 +248,30 @@ void setup() {
         return;
     }
 
+    xFaceWindowTimer = xTimerCreate("FaceWindowTimer", pdMS_TO_TICKS(FACE_WINDOW_MS),
+                                    pdFALSE, NULL, faceWindowCallback);
+    xAutoLockTimer   = xTimerCreate("AutoLockTimer", pdMS_TO_TICKS(AUTO_LOCK_MS),
+                                    pdFALSE, NULL, autoLockCallback);
+    xLockoutTimer    = xTimerCreate("LockoutTimer", pdMS_TO_TICKS(LOCKOUT_MS),
+                                    pdFALSE, NULL, lockoutCallback);
+
+    if (xFaceWindowTimer == NULL || xAutoLockTimer == NULL || xLockoutTimer == NULL) {
+        Serial.println("[ERROR] Gagal membuat Software Timer FreeRTOS!");
+        return;
+    }
+
+    initDoorIndicators();
+
     gCtx.inGracePeriod = true;
     gCtx.graceUntilMs = millis() + STARTUP_GRACE_MS;
 
-    xTaskCreatePinnedToCore(vMqttTask,      "TaskMQTT",      8192, NULL, 2, NULL, 0);
-    xTaskCreatePinnedToCore(vHeartbeatTask, "TaskHeartbeat", 3072, NULL, 1, NULL, 1);
+    initPerimeterSensors();
+
+    xTaskCreatePinnedToCore(vPerimeterReadTask, "TaskPerimeterRead", 4096, NULL, 4, NULL, 1);
+    xTaskCreatePinnedToCore(vAccessInputTask,   "TaskAccessInput",   4096, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(vDoorControlTask,   "TaskDoorControl",   3072, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(vMqttTask,          "TaskMQTT",          8192, NULL, 2, NULL, 0);
+    xTaskCreatePinnedToCore(vHeartbeatTask,     "TaskHeartbeat",     3072, NULL, 1, NULL, 1);
 
     Serial.printf("[ESP32_DOOR] Broker target: %s:%d\n", MQTT_BROKER_IP, MQTT_BROKER_PORT);
 }

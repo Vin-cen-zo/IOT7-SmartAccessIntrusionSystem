@@ -4,6 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
+#include "freertos/timers.h"
 #include "mqtt_contract.h"
 
 enum class DoorState : uint8_t {
@@ -41,10 +42,16 @@ extern SemaphoreHandle_t xStateMutex;
 extern QueueHandle_t xMqttOutQueue;
 extern QueueHandle_t xDoorCmdQueue;
 extern SemaphoreHandle_t xIntrusionSem;
+extern TimerHandle_t xFaceWindowTimer;
+extern TimerHandle_t xAutoLockTimer;
+extern TimerHandle_t xLockoutTimer;
 extern SystemContext gCtx;
 
 const char* doorStateToString(DoorState state);
 bool enqueueMqttMessage(const char* topic, const char* payload, bool retain);
+bool enqueueDoorCommand(DoorCommand cmd);
+bool isPerimeterGraceActive();
 bool publishDoorStatus();
+bool publishDoorAlert(const char* type, const char* detail);
 void onVisionResultReceived(bool faceValid, const char* user, float score);
 void onHubCommandReceived(const char* cmd);
