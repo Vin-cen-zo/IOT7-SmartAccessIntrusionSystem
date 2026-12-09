@@ -109,3 +109,11 @@ IMAGEKIT_PRESENCE_TIMEOUT_SEC: float = float(
 IMAGEKIT_MOVEMENT_THRESHOLD: float = float(
     os.environ.get("IMAGEKIT_MOVEMENT_THRESHOLD", "0.15")
 )
+
+# Integrasi Blynk Cloud Image Gallery V5 via HTTPS REST API (opsional; token wajib di .env)
+BLYNK_AUTH_TOKEN: str = os.environ.get("BLYNK_AUTH_TOKEN", "")
+BLYNK_API_BASE_URL: str = os.environ.get(
+    "BLYNK_API_BASE_URL", "https://blynk.cloud/external/api"
+)
+BLYNK_IMAGE_PIN: str = os.environ.get("BLYNK_IMAGE_PIN", "v5")
+BLYNK_TIMEOUT_SEC: float = float(os.environ.get("BLYNK_TIMEOUT_SEC", "8.0"))
