@@ -7,9 +7,11 @@ import logging
 import math
 import threading
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -23,7 +25,7 @@ from image_source import (
     create_image_source,
     parse_source_specs,
 )
-from imagekit_uploader import ImageKitUploader, UploadEventGate
+from imagekit_uploader import ImageKitUploader, UploadEventGate, UploadResult
 from mqtt_client import VisionMqttClient
 from recognizer import FaceRecognizer
 
@@ -374,6 +376,67 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def update_blynk_image_gallery(
+    image_url: str,
+    auth_token: str,
+    api_base_url: str = config.BLYNK_API_BASE_URL,
+    pin: str = config.BLYNK_IMAGE_PIN,
+    timeout_sec: float = config.BLYNK_TIMEOUT_SEC,
+) -> bool:
+    """Kirim URL snapshot ImageKit terbaru ke widget Image Gallery Blynk via HTTPS REST API."""
+    token = auth_token.strip()
+    url = image_url.strip()
+    if not token or not url:
+        return False
+
+    base_url = (api_base_url.strip() or "https://blynk.cloud/external/api").rstrip("/")
+    pin_name = (pin.strip() or "v5").lower()
+
+    prop_query = urllib.parse.urlencode({"token": token, "pin": pin_name, "urls": url})
+    val_query = urllib.parse.urlencode({"token": token, pin_name: "1"})
+    endpoints = (
+        f"{base_url}/update/property?{prop_query}",
+        f"{base_url}/update?{val_query}",
+    )
+
+    try:
+        for endpoint in endpoints:
+            req = urllib.request.Request(
+                endpoint,
+                headers={"User-Agent": "VisionNode/1.0"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                resp.read()
+        logger.info("[BLYNK] Image Gallery %s diperbarui -> %s", pin_name.upper(), url)
+        return True
+    except Exception as exc:
+        logger.warning("[BLYNK] Gagal memperbarui %s: %s", pin_name.upper(), exc)
+        return False
+
+
+def make_blynk_on_result_callback(
+    auth_token: str,
+    api_base_url: str = config.BLYNK_API_BASE_URL,
+    pin: str = config.BLYNK_IMAGE_PIN,
+    timeout_sec: float = config.BLYNK_TIMEOUT_SEC,
+) -> Callable[[UploadResult], None]:
+    """Bangun callback `on_result` ImageKitUploader untuk meneruskan URL valid ke Blynk."""
+
+    def _on_result(result: UploadResult) -> None:
+        if not result.ok or not result.url:
+            return
+        update_blynk_image_gallery(
+            image_url=result.url,
+            auth_token=auth_token,
+            api_base_url=api_base_url,
+            pin=pin,
+            timeout_sec=timeout_sec,
+        )
+
+    return _on_result
+
+
 def build_image_source(source_spec: str, allow_fallback: bool) -> ImageSource:
     """Bangun ImageSource utama + wrapper FallbackImageSource bila diperlukan."""
     primary = create_image_source(
@@ -425,6 +488,16 @@ def main() -> int:
 
     uploader: Optional[ImageKitUploader] = None
     if not args.no_upload and config.IMAGEKIT_PRIVATE_KEY:
+        blynk_on_result = (
+            make_blynk_on_result_callback(
+                auth_token=config.BLYNK_AUTH_TOKEN,
+                api_base_url=config.BLYNK_API_BASE_URL,
+                pin=config.BLYNK_IMAGE_PIN,
+                timeout_sec=config.BLYNK_TIMEOUT_SEC,
+            )
+            if config.BLYNK_AUTH_TOKEN.strip()
+            else None
+        )
         uploader = ImageKitUploader(
             private_key=config.IMAGEKIT_PRIVATE_KEY,
             upload_url=config.IMAGEKIT_UPLOAD_URL,
@@ -435,8 +508,14 @@ def main() -> int:
             timeout_sec=config.IMAGEKIT_TIMEOUT_SEC,
             retention_hours=config.IMAGEKIT_RETENTION_HOURS,
             cleanup_interval_min=config.IMAGEKIT_CLEANUP_INTERVAL_MIN,
+            on_result=blynk_on_result,
         )
         uploader.start()
+        if blynk_on_result is not None:
+            logger.info(
+                "[BLYNK] Callback update Image Gallery aktif | pin=%s",
+                config.BLYNK_IMAGE_PIN.strip().upper() or "V5",
+            )
 
     pipelines: List[SourcePipeline] = []
 

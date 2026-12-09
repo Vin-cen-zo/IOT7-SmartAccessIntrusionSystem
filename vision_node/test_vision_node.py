@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -37,7 +38,13 @@ from imagekit_uploader import (
     parse_upload_triggers,
 )
 from launcher import get_dataset_summary, resolve_python_executable, save_env_values
-from main import SourcePipeline, annotate_event_frame, compose_grid
+from main import (
+    SourcePipeline,
+    annotate_event_frame,
+    compose_grid,
+    make_blynk_on_result_callback,
+    update_blynk_image_gallery,
+)
 from mqtt_client import VisionMqttClient
 from recognizer import FaceRecognizer, is_valid_username, select_largest_face
 
@@ -779,6 +786,101 @@ class TestImageKitUploaderAndAlerts(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class TestBlynkImageGalleryCallback(unittest.TestCase):
+    def test_callback_updates_blynk_property_and_value_when_token_set(self) -> None:
+        requested_paths: list[str] = []
+
+        class MockBlynkHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                requested_paths.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), MockBlynkHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            callback = make_blynk_on_result_callback(
+                auth_token="test_blynk_token",
+                api_base_url=f"http://127.0.0.1:{port}/external/api",
+                pin="v5",
+                timeout_sec=3.0,
+            )
+            image_url = "https://ik.imagekit.io/demo/smart-access/events/2026_test.jpg?updatedAt=123&a=b"
+            callback(
+                UploadResult(
+                    ok=True,
+                    file_name="2026_test.jpg",
+                    url=image_url,
+                    file_id="ik_1",
+                )
+            )
+
+            self.assertEqual(len(requested_paths), 2)
+            parsed_prop = urllib.parse.urlparse(requested_paths[0])
+            self.assertEqual(parsed_prop.path, "/external/api/update/property")
+            self.assertEqual(
+                urllib.parse.parse_qs(parsed_prop.query),
+                {
+                    "token": ["test_blynk_token"],
+                    "pin": ["v5"],
+                    "urls": [image_url],
+                },
+            )
+
+            parsed_val = urllib.parse.urlparse(requested_paths[1])
+            self.assertEqual(parsed_val.path, "/external/api/update")
+            self.assertEqual(
+                urllib.parse.parse_qs(parsed_val.query),
+                {
+                    "token": ["test_blynk_token"],
+                    "v5": ["1"],
+                },
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_callback_skips_safely_when_token_empty_or_upload_failed(self) -> None:
+        with patch("main.urllib.request.urlopen") as mock_urlopen:
+            # Token kosong -> skip tanpa request
+            cb_empty = make_blynk_on_result_callback(auth_token="")
+            cb_empty(
+                UploadResult(
+                    ok=True,
+                    file_name="ok.jpg",
+                    url="https://ik.imagekit.io/demo/ok.jpg",
+                )
+            )
+
+            # Upload gagal atau URL kosong -> skip tanpa request
+            cb_valid = make_blynk_on_result_callback(auth_token="valid_token")
+            cb_valid(UploadResult(ok=False, file_name="fail.jpg", error="HTTP 500"))
+            cb_valid(UploadResult(ok=True, file_name="no_url.jpg", url=None))
+            cb_valid(UploadResult(ok=True, file_name="blank_url.jpg", url="   "))
+
+            mock_urlopen.assert_not_called()
+
+    def test_update_handles_network_error_without_raising(self) -> None:
+        with patch(
+            "main.urllib.request.urlopen",
+            side_effect=OSError("simulated network failure"),
+        ):
+            ok = update_blynk_image_gallery(
+                image_url="https://ik.imagekit.io/demo/fail.jpg",
+                auth_token="valid_token",
+                api_base_url="https://blynk.cloud/external/api",
+                pin="v5",
+                timeout_sec=2.0,
+            )
+            self.assertFalse(ok)
 
 
 if __name__ == "__main__":
