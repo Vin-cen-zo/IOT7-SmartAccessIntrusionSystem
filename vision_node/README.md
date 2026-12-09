@@ -19,21 +19,22 @@ Modul deteksi & pengenalan wajah berbasis **OpenCV YuNet + SFace** yang mem-publ
 | `mqtt_client.py` | Klien `paho-mqtt` v2 (`CallbackAPIVersion.VERSION2`) non-blocking dengan `QoS 0` dan `retain=False` |
 | `download_models.py` | Skrip pengunduh model ONNX resmi OpenCV Zoo ke `vision_node/models/` |
 | `enroll.py` | Utilitas perekaman 3–5 foto wajah user ke `vision_node/dataset/<username>/` |
+| `mosquitto.conf` | Konfigurasi Mosquitto Broker lokal (`listener 1883 0.0.0.0`, `allow_anonymous true`) |
 | `test_vision_node.py` | Unit test kontrak MQTT, logika 5-frame + cooldown, dan smoke test model ONNX |
 
 ---
 
 ## 1. Setup Mosquitto Broker (Windows)
 
-1. Tambahkan dua baris berikut ke `mosquitto.conf`:
+1. File konfigurasi siap pakai tersedia di `vision_node/mosquitto.conf`:
    ```text
    listener 1883 0.0.0.0
    allow_anonymous true
    ```
 2. Buka aturan *inbound* **TCP port `1883`** di Windows Defender Firewall.
-3. Jalankan broker:
+3. Jalankan broker dari root repo:
    ```powershell
-   mosquitto -c <path>\mosquitto.conf -v
+   mosquitto -c vision_node\mosquitto.conf -v
    ```
 
 ---
