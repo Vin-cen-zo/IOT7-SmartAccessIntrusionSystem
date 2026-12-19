@@ -201,14 +201,17 @@ void onHubCommandReceived(const char* cmd) {
         gCtx.state = DoorState::ARMED;
 
         if (gCtx.doorOpen) {
-            gCtx.pendingRelock = true;
+            // Tetap enforce pintu harus tertutup saat ARM/RESET_ALARM setelah grace singkat.
+            gCtx.pendingRelock = false;
+            gCtx.inGracePeriod = true;
+            gCtx.graceUntilMs = millis() + SERVO_GRACE_MS;
             xSemaphoreGive(xStateMutex);
 
             if (xFaceWindowTimer != NULL) xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
             if (xAutoLockTimer != NULL)   xTimerStop(xAutoLockTimer, pdMS_TO_TICKS(20));
 
             publishDoorStatus();
-            Serial.printf("[CMD] %s -> CLOSE_DOOR (menunggu pintu ditutup)\n", cmd);
+            Serial.printf("[CMD] %s -> ARMED (pintu masih terbuka, wajib ditutup!)\n", cmd);
             return;
         }
 

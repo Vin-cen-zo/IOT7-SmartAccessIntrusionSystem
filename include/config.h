@@ -34,7 +34,7 @@ static constexpr uint8_t PIN_HUB_LED_GREEN = 27;
 // 3. Konstanta Kalibrasi Hardware (Sesuaikan Saat Kalibrasi Hardware)
 // ============================================================================
 static constexpr uint8_t REED_OPEN_STATE     = HIGH; // HIGH (NC) atau LOW (NO)
-static constexpr uint8_t BUZZER_ACTIVE_LEVEL = LOW;  // LOW atau HIGH tergantung modul 3-pin
+static constexpr uint8_t BUZZER_ACTIVE_LEVEL = HIGH; // HIGH untuk buzzer 2-pin active (+->25, -->GND)
 static constexpr int     SERVO_LOCK_ANGLE    = 0;    // Sudut posisi terkunci (derajat)
 static constexpr int     SERVO_UNLOCK_ANGLE  = 90;   // Sudut posisi terbuka (derajat)
 
@@ -49,8 +49,8 @@ struct AuthorizedUser {
 };
 
 static constexpr AuthorizedUser AUTHORIZED_USERS[] = {
-    {"A1B2C3D4", "andi"}, // Ganti dengan UID fisik kartu/tag RFID user 1
-    {"E5F60718", "budi"}  // Ganti dengan UID fisik kartu/tag RFID user 2
+    {"D255F006", "marshal"}, // Kartu RFID fisik
+    {"AA3F6906", "andi"}     // Gantungan kunci RFID fisik
 };
 
 static constexpr size_t AUTHORIZED_USER_COUNT =

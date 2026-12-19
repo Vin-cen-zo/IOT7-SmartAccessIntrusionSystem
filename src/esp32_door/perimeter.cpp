@@ -87,6 +87,47 @@ static void handlePendingRelockIfClosed() {
     }
 }
 
+static void evaluateReedPerimeter() {
+    bool isOpen = (digitalRead(PIN_REED_SWITCH) == REED_OPEN_STATE);
+    bool graceActive = isPerimeterGraceActive();
+    bool changed = false;
+    bool triggerForcedEntry = false;
+
+    if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (gCtx.doorOpen != isOpen) {
+            gCtx.doorOpen = isOpen;
+            changed = true;
+        }
+
+        if (isOpen && gCtx.state == DoorState::ARMED && !graceActive && !gCtx.pendingRelock) {
+            gCtx.state = DoorState::ALARM;
+            gCtx.faceValidActive = false;
+            gCtx.pendingRelock = false;
+            strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
+            gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
+            strncpy(gCtx.activeUser, "none", sizeof(gCtx.activeUser) - 1);
+            gCtx.activeUser[sizeof(gCtx.activeUser) - 1] = '\0';
+            triggerForcedEntry = true;
+        }
+        xSemaphoreGive(xStateMutex);
+    }
+
+    if (triggerForcedEntry) {
+        if (xFaceWindowTimer != NULL) {
+            xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
+        }
+        publishDoorStatus();
+        publishDoorAlert(ALERT_FORCED_ENTRY, "reed_opened");
+        Serial.println("[ALERT] FORCED_ENTRY terdeteksi (Reed Switch terbuka)!");
+    } else if (changed) {
+        Serial.printf("[PERIMETER] Status pintu: %s\n", isOpen ? "OPEN" : "CLOSED");
+        publishDoorStatus();
+        if (!isOpen) {
+            handlePendingRelockIfClosed();
+        }
+    }
+}
+
 void vPerimeterReadTask(void* pvParameters) {
     (void)pvParameters;
 
@@ -98,46 +139,9 @@ void vPerimeterReadTask(void* pvParameters) {
         if (isrReedTriggered) {
             vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_REED_MS));
             isrReedTriggered = false;
-
-            bool isOpen = (digitalRead(PIN_REED_SWITCH) == REED_OPEN_STATE);
-            bool graceActive = isPerimeterGraceActive();
-            bool changed = false;
-            bool triggerForcedEntry = false;
-
-            if (xSemaphoreTake(xStateMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-                if (gCtx.doorOpen != isOpen) {
-                    gCtx.doorOpen = isOpen;
-                    changed = true;
-                }
-
-                if (isOpen && gCtx.state == DoorState::ARMED && !graceActive && !gCtx.pendingRelock) {
-                    gCtx.state = DoorState::ALARM;
-                    gCtx.faceValidActive = false;
-                    gCtx.pendingRelock = false;
-                    strncpy(gCtx.pendingFaceUser, "none", sizeof(gCtx.pendingFaceUser) - 1);
-                    gCtx.pendingFaceUser[sizeof(gCtx.pendingFaceUser) - 1] = '\0';
-                    strncpy(gCtx.activeUser, "none", sizeof(gCtx.activeUser) - 1);
-                    gCtx.activeUser[sizeof(gCtx.activeUser) - 1] = '\0';
-                    triggerForcedEntry = true;
-                }
-                xSemaphoreGive(xStateMutex);
-            }
-
-            if (triggerForcedEntry) {
-                if (xFaceWindowTimer != NULL) {
-                    xTimerStop(xFaceWindowTimer, pdMS_TO_TICKS(20));
-                }
-                publishDoorStatus();
-                publishDoorAlert(ALERT_FORCED_ENTRY, "reed_opened");
-                Serial.println("[ALERT] FORCED_ENTRY terdeteksi (Reed Switch terbuka)!");
-            } else if (changed) {
-                Serial.printf("[PERIMETER] Status pintu: %s\n", isOpen ? "OPEN" : "CLOSED");
-                publishDoorStatus();
-                if (!isOpen) {
-                    handlePendingRelockIfClosed();
-                }
-            }
         }
+        // Poll tiap siklus (100 ms) agar pintu yang sudah terbuka saat boot/ARM tetap memicu ALARM.
+        evaluateReedPerimeter();
 
         if (isrVibTriggered) {
             isrVibTriggered = false;
